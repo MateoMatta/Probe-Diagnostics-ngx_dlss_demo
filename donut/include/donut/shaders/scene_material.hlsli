@@ -85,6 +85,16 @@ float SpecPowerToRoughness(in float s) {
 
 float AdjustRoughnessToksvig(float roughness, float normalMapLen)
 {
+    float r2 = roughness * roughness;
+    if (r2 == 0.0f)
+        return 0.0f;
+    if (roughness > 0.0f && roughness <= 1.0f && normalMapLen > 0.0f && normalMapLen <= 1.0f)
+    {
+        float powerTimesR2 = 2.0f * (1.0f - r2);
+        float denominator = 2.0f * powerTimesR2 * (1.0f - normalMapLen) + normalMapLen * r2;
+        float adjustedPowerTimesR2 = max(normalMapLen * powerTimesR2 * r2 / denominator, 0.01f * powerTimesR2);
+        return sqrt(2.0f * r2 / (adjustedPowerTimesR2 + 2.0f * r2));
+    }
     float toksvigAggressiveness = 2;
     float shininess = RoughnessToSpecPower(roughness) * toksvigAggressiveness;
     float ft = normalMapLen / lerp(shininess, 1.0f, normalMapLen);

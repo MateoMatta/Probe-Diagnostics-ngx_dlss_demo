@@ -40,6 +40,7 @@
 #include <random>
 #include <chrono>
 #include <array>
+#include <unordered_map>
 
 #if !__linux__
 #include <nvapi.h>
@@ -58,6 +59,7 @@
 #include <donut/core/log.h>
 #include <donut/engine/CommonRenderPasses.h>
 #include <donut/engine/FramebufferFactory.h>
+#include <donut/engine/ObjectFile.h>
 #include <donut/engine/Scene.h>
 #include <donut/engine/ShaderFactory.h>
 #include <donut/engine/TextureCache.h>
@@ -90,6 +92,8 @@ using namespace donut::vfs;
 using namespace donut::engine;
 using namespace donut::render;
 
+#include <donut/shaders/material_cb.h>
+
 #ifndef DONUT_WITH_NGX
 #error This sample is to demonstrate NGX DLSS.  Please configure donut via Cmake to use NGX by setting DONUT_WITH_NGX option to ON
 #endif
@@ -114,7 +118,223 @@ constexpr float VARIABLE_RATIO = -2.0f; // Use a random variable scaling ratio (
 
 constexpr size_t NUM_OFFSET_SEQUENCES = 64; // Use a large number of Halton sequence offsets to accomodate large scaling ratios.
 
+class ObservableGBufferPass : public GBufferFillPass
+{
+public:
+    using GBufferFillPass::GBufferFillPass;
+    nvrhi::IBuffer* GetViewBuffer() const { return m_GBufferCB; }
+};
+
 #if USE_DX11
+class DiagnosticNoMapPass : public GBufferFillPass
+{
+public:
+    enum class Map { Normal, Diffuse, Specular };
+private:
+    nvrhi::ICommandList* m_Commands;
+    std::unordered_map<const Material*, std::unique_ptr<Material>> m_Materials;
+    Map m_Map;
+    unsigned m_MapCount = 0;
+public:
+    DiagnosticNoMapPass(nvrhi::IDevice* device, std::shared_ptr<CommonRenderPasses> common,
+                        nvrhi::ICommandList* commands, Map map)
+        : GBufferFillPass(device, common), m_Commands(commands), m_Map(map) {}
+
+    bool SetupMaterial(const Material* material, nvrhi::GraphicsState& state) override
+    {
+        auto& copy = m_Materials[material];
+        if (!copy)
+        {
+            copy = std::make_unique<Material>(*material);
+            if (m_Map == Map::Normal)
+            {
+                if (copy->normalsTexture && copy->normalsTexture->texture) ++m_MapCount;
+                copy->normalsTexture.reset();
+            }
+            else if (m_Map == Map::Diffuse)
+            {
+                if (copy->diffuseTexture && copy->diffuseTexture->texture) ++m_MapCount;
+                copy->diffuseTexture.reset();
+            }
+            else
+            {
+                if (copy->specularTexture && copy->specularTexture->texture && copy->specularTextureType) ++m_MapCount;
+                copy->specularTexture.reset();
+                copy->specularTextureType = 0;
+            }
+            copy->materialConstants = m_Device->createBuffer(
+                nvrhi::utils::CreateConstantBufferDesc(sizeof(MaterialConstants), "DiagnosticMaterialConstants"));
+            if (!copy->materialConstants)
+            {
+                temporal_diagnostics::fail_scene_normals("create_material_buffer");
+                copy.reset();
+                return false;
+            }
+            UpdateMaterialConstantBuffer(m_Commands, copy.get(), copy->materialConstants);
+        }
+        return GBufferFillPass::SetupMaterial(copy.get(), state);
+    }
+
+    unsigned MapCount() const { return m_MapCount; }
+};
+
+class DiagnosticMaterialIdPass : public MaterialIDPass
+{
+    nvrhi::ICommandList* m_Commands;
+    std::unordered_map<const Material*, std::unique_ptr<Material>> m_Materials;
+protected:
+    nvrhi::GraphicsPipelineHandle CreateGraphicsPipeline(MaterialDomain domain, const IView* view,
+        nvrhi::IFramebuffer* framebuffer, const CreateParameters& params) override
+    {
+        auto base = GBufferFillPass::CreateGraphicsPipeline(domain, view, framebuffer, params);
+        if (!base) return nullptr;
+        auto desc = base->GetDesc();
+        if (domain == MD_ALPHA_TESTED)
+            desc.renderState.blendState.alphaToCoverage = true;
+        return m_Device->createGraphicsPipeline(desc, framebuffer);
+    }
+    nvrhi::ShaderHandle CreatePixelShader(ShaderFactory& shaders, const IView*, const CreateParameters&,
+                                           MaterialDomain) override
+    {
+        return shaders.CreateShader(ShaderLocation::FRAMEWORK, "passes/material_id_diagnostic_ps.hlsl", "main",
+                                    nullptr, nvrhi::ShaderType::SHADER_PIXEL);
+    }
+public:
+    DiagnosticMaterialIdPass(nvrhi::IDevice* device, std::shared_ptr<CommonRenderPasses> common,
+                             nvrhi::ICommandList* commands)
+        : MaterialIDPass(device, common), m_Commands(commands) {}
+
+    bool SetupMaterial(const Material* material, nvrhi::GraphicsState& state) override
+    {
+        auto& copy = m_Materials[material];
+        if (!copy)
+        {
+            copy = std::make_unique<Material>(*material);
+            copy->materialConstants = m_Device->createBuffer(
+                nvrhi::utils::CreateConstantBufferDesc(sizeof(MaterialConstants), "DiagnosticMaterialIdConstants"));
+            if (!copy->materialConstants)
+            {
+                temporal_diagnostics::fail_scene_subpixel("create_material_buffer");
+                copy.reset();
+                return false;
+            }
+            UpdateMaterialConstantBuffer(m_Commands, copy.get(), copy->materialConstants);
+        }
+        return MaterialIDPass::SetupMaterial(copy.get(), state);
+    }
+};
+
+class DiagnosticMaterialReferencePass : public DiagnosticMaterialIdPass
+{
+protected:
+    nvrhi::ShaderHandle CreatePixelShader(ShaderFactory& shaders, const IView*, const CreateParameters&,
+                                           MaterialDomain) override
+    {
+        return shaders.CreateShader(ShaderLocation::FRAMEWORK, "passes/material_reference_ps.hlsl", "main",
+                                    nullptr, nvrhi::ShaderType::SHADER_PIXEL);
+    }
+public:
+    using DiagnosticMaterialIdPass::DiagnosticMaterialIdPass;
+};
+
+class DiagnosticNoAlphaCoveragePass : public DiagnosticMaterialIdPass
+{
+protected:
+    nvrhi::GraphicsPipelineHandle CreateGraphicsPipeline(MaterialDomain domain, const IView* view,
+        nvrhi::IFramebuffer* framebuffer, const CreateParameters& params) override
+    {
+        return GBufferFillPass::CreateGraphicsPipeline(domain, view, framebuffer, params);
+    }
+public:
+    using DiagnosticMaterialIdPass::DiagnosticMaterialIdPass;
+};
+
+class DiagnosticFrontAlphaPass : public DiagnosticMaterialIdPass, public IGeometryDrawObserver
+{
+    nvrhi::TextureHandle m_PreviousDepth;
+    nvrhi::BufferHandle m_DrawIdBuffer;
+    std::unordered_map<const BufferGroup*, uint32_t> m_BufferGroups;
+    std::vector<const BufferGroup*> m_GroupList;
+    std::vector<temporal_diagnostics::SceneAlphaDraw> m_Draws;
+    bool m_ValidDraws = true;
+protected:
+    nvrhi::GraphicsPipelineHandle CreateGraphicsPipeline(MaterialDomain domain, const IView* view,
+        nvrhi::IFramebuffer* framebuffer, const CreateParameters& params) override
+    {
+        auto pipeline = GBufferFillPass::CreateGraphicsPipeline(domain, view, framebuffer, params);
+        if (!pipeline || pipeline->GetDesc().primType != nvrhi::PrimitiveType::TRIANGLE_LIST ||
+            pipeline->GetDesc().GS)
+        {
+            temporal_diagnostics::fail_scene_subpixel("alpha_primitive_topology");
+            return nullptr;
+        }
+        return pipeline;
+    }
+    nvrhi::ShaderHandle CreatePixelShader(ShaderFactory& shaders, const IView*, const CreateParameters&,
+                                           MaterialDomain) override
+    {
+        return shaders.CreateShader(ShaderLocation::FRAMEWORK, "passes/material_front_alpha_ps.hlsl",
+                                    m_PreviousDepth ? "main_peel" : "main",
+                                    nullptr, nvrhi::ShaderType::SHADER_PIXEL);
+    }
+    void CreateViewBindings(nvrhi::BindingLayoutHandle& layout, nvrhi::BindingSetHandle& set,
+                            const CreateParameters& params) override
+    {
+        nvrhi::BindingSetDesc bindings;
+        bindings.VS = { nvrhi::BindingSetItem::ConstantBuffer(0, m_GBufferCB) };
+        bindings.PS = { nvrhi::BindingSetItem::ConstantBuffer(1, m_GBufferCB),
+                        nvrhi::BindingSetItem::ConstantBuffer(2, m_DrawIdBuffer) };
+        if (m_PreviousDepth) bindings.PS.push_back(nvrhi::BindingSetItem::Texture_SRV(4, m_PreviousDepth));
+        bindings.trackLiveness = params.trackLiveness;
+        nvrhi::utils::CreateBindingSetAndLayout(m_Device, bindings, layout, set);
+    }
+public:
+    using DiagnosticMaterialIdPass::DiagnosticMaterialIdPass;
+    void SetPreviousDepth(nvrhi::ITexture* depth) { m_PreviousDepth = depth; }
+    bool PrepareDrawIdentity(const std::vector<MeshInfo*>& meshes)
+    {
+        m_DrawIdBuffer = m_Device->createBuffer(
+            nvrhi::utils::CreateConstantBufferDesc(16, "DiagnosticAlphaDrawId"));
+        if (!m_DrawIdBuffer)
+            return false;
+        for (const auto* mesh : meshes)
+        {
+            if (!mesh || !mesh->buffers)
+                return false;
+            if (m_BufferGroups.find(mesh->buffers) == m_BufferGroups.end())
+            {
+                m_BufferGroups.emplace(mesh->buffers, static_cast<uint32_t>(m_BufferGroups.size() + 1));
+                m_GroupList.push_back(mesh->buffers);
+            }
+        }
+        return true;
+    }
+    void BeforeDraw(nvrhi::ICommandList* commands, const Material* material, const BufferGroup* buffers,
+                    const nvrhi::DrawArguments& args) override
+    {
+        const auto group = m_BufferGroups.find(buffers);
+        if (!commands || !material || material->materialID <= 0 || group == m_BufferGroups.end() ||
+            args.instanceCount != 1 || m_Draws.size() >= 16777216)
+        {
+            m_ValidDraws = false;
+            return;
+        }
+        m_Draws.push_back({ static_cast<uint32_t>(material->materialID), group->second,
+                            args.startIndexLocation, args.startVertexLocation, args.startInstanceLocation,
+                            args.vertexCount, args.instanceCount });
+        const uint32_t constants[4] = { static_cast<uint32_t>(m_Draws.size()), 0, 0, 0 };
+        commands->writeBuffer(m_DrawIdBuffer, constants, sizeof(constants));
+    }
+    bool ValidDraws() const { return m_ValidDraws && !m_Draws.empty(); }
+    const std::vector<temporal_diagnostics::SceneAlphaDraw>& Draws() const { return m_Draws; }
+    const std::vector<const BufferGroup*>& Groups() const { return m_GroupList; }
+    bool SetupMaterial(const Material* material, nvrhi::GraphicsState& state) override
+    {
+        return material && material->domain == MD_ALPHA_TESTED &&
+            DiagnosticMaterialIdPass::SetupMaterial(material, state);
+    }
+};
+
 class DiagnosticObjectIdPass : public GBufferFillPass
 {
 protected:
@@ -228,7 +448,7 @@ private:
     std::shared_ptr<TransparentDrawStrategy> m_TransparentDrawStrategy;
     std::unique_ptr<RenderTargets>      m_RenderTargets;
     std::shared_ptr<ForwardShadingPass> m_ForwardPass;
-    std::unique_ptr<GBufferFillPass>    m_GBufferPass;
+    std::unique_ptr<ObservableGBufferPass> m_GBufferPass;
     std::unique_ptr<DeferredLightingPass> m_DeferredLightingPass;
     std::unique_ptr<SkyPass>            m_SkyPass;
     std::unique_ptr<EnvironmentMapPass> m_EnvironmentMapPass;
@@ -746,7 +966,7 @@ public:
         GBufferFillPass::CreateParameters GBufferParams;
         GBufferParams.enableMotionVectors = true;
         GBufferParams.stencilWriteMask = motionVectorStencilMask;
-        m_GBufferPass = std::make_unique<GBufferFillPass>(GetDevice(), m_CommonPasses);
+        m_GBufferPass = std::make_unique<ObservableGBufferPass>(GetDevice(), m_CommonPasses);
         m_GBufferPass->Init(*m_ShaderFactory, *m_RenderTargets->m_GBufferFramebuffer, *m_View, GBufferParams);
         m_GBufferBindingSets.clear();
 #if USE_DX11
@@ -1235,6 +1455,275 @@ public:
             m_ui.EnableMaterialEvents);
 
 #if USE_DX11
+        if (temporal_diagnostics::enabled(GetDevice()))
+        {
+            temporal_diagnostics::capture_gbuffer_jitter(GetDevice(), m_GBufferPass->GetViewBuffer(),
+                m_RenderTargets->m_GBufferDiffuse, m_ShaderFactory.get(), m_DiagnosticFrame + 1);
+            if (temporal_diagnostics::scene_jitter_test_enabled(m_DiagnosticFrame + 1))
+            {
+                auto* sourceView = dynamic_cast<PlanarView*>(m_View.get());
+                if (!sourceView || m_ui.DiagnosticCameraMotion || m_ui.DiagnosticObjects)
+                    temporal_diagnostics::fail_scene_jitter("expected_static_planar_scene");
+                else if (temporal_diagnostics::capture_scene_jitter(GetDevice(), m_RenderTargets->m_GBufferDiffuse, 0,
+                             renderSize.x, renderSize.y, renderOffset.x, renderOffset.y))
+                {
+                    const bool testSceneNormals = m_DiagnosticFrame + 1 == 120 &&
+                        !temporal_diagnostics::scene_phase_sweep_enabled(m_DiagnosticFrame + 1);
+                    unsigned normalMapCount = 0;
+                    if (testSceneNormals)
+                        temporal_diagnostics::capture_scene_normals(GetDevice(), m_RenderTargets->m_GBufferNormals,
+                            m_RenderTargets->m_GBufferDiffuse, 0, renderSize.x, renderSize.y, renderOffset.x, renderOffset.y,
+                            m_RenderTargets->m_GBufferSpecular, m_RenderTargets->m_MotionVectors, m_RenderTargets->m_Depth);
+                    nvrhi::ITexture* sources[] = { m_RenderTargets->m_GBufferDiffuse, m_RenderTargets->m_GBufferSpecular,
+                        m_RenderTargets->m_GBufferNormals, m_RenderTargets->m_MotionVectors, m_RenderTargets->m_Depth };
+                    std::array<nvrhi::TextureHandle, 5> temporary;
+                    bool valid = true;
+                    for (size_t i = 0; i < temporary.size(); ++i)
+                    {
+                        auto desc = sources[i]->GetDesc();
+                        desc.debugName = "SceneJitterDiagnostic";
+                        temporary[i] = GetDevice()->createTexture(desc);
+                        valid = valid && temporary[i] && temporary[i].Get() != sources[i];
+                    }
+                    if (!valid)
+                        temporal_diagnostics::fail_scene_jitter("create_temporary_targets");
+                    else
+                    {
+                        FramebufferFactory tempFramebuffer(GetDevice());
+                        tempFramebuffer.RenderTargets = { temporary[0], temporary[1], temporary[2], temporary[3] };
+                        tempFramebuffer.DepthTarget = temporary[4];
+                        GBufferFillPass::CreateParameters params;
+                        params.enableMotionVectors = true;
+                        params.stencilWriteMask = 0x01;
+                        GBufferFillPass pass(GetDevice(), m_CommonPasses);
+                        pass.Init(*m_ShaderFactory, tempFramebuffer, *m_View, params);
+                        const float2 originalJitter = sourceView->GetPixelOffset();
+                        const float2 offsets[] = { originalJitter, originalJitter + float2(1.f, 0.f),
+                            originalJitter + float2(0.f, 1.f), -originalJitter };
+                        for (unsigned i = 0; i < std::size(offsets); ++i)
+                        {
+                            for (unsigned target = 0; target < 4; ++target)
+                                m_CommandList->clearTextureFloat(temporary[target], nvrhi::AllSubresources, nvrhi::Color(0.f));
+                            m_CommandList->clearTextureFloat(temporary[4], nvrhi::AllSubresources, nvrhi::Color(1.f, 0.f, 0.f, 0.f));
+                            PlanarView testView = *sourceView;
+                            testView.SetPixelOffset(offsets[i]);
+                            testView.SetMatrices(sourceView->GetViewMatrix(), sourceView->GetProjectionMatrix(false));
+                            RenderCompositeView(m_CommandList, &testView, m_ViewPrevious.get(), tempFramebuffer,
+                                *m_OpaqueDrawStrategy, pass, "SceneJitterDiagnostic", false);
+                            if (testSceneNormals && i == 0)
+                                temporal_diagnostics::capture_scene_normals(GetDevice(), temporary[2], temporary[0], 1,
+                                    renderSize.x, renderSize.y, renderOffset.x, renderOffset.y,
+                                    m_RenderTargets->m_GBufferSpecular, m_RenderTargets->m_MotionVectors, temporary[4]);
+                            if (!temporal_diagnostics::capture_scene_jitter(GetDevice(), temporary[0], i + 1,
+                                    renderSize.x, renderSize.y, renderOffset.x, renderOffset.y))
+                                break;
+                        }
+                        if (testSceneNormals)
+                        {
+                            for (unsigned target = 0; target < 4; ++target)
+                                m_CommandList->clearTextureFloat(temporary[target], nvrhi::AllSubresources, nvrhi::Color(0.f));
+                            m_CommandList->clearTextureFloat(temporary[4], nvrhi::AllSubresources, nvrhi::Color(1.f, 0.f, 0.f, 0.f));
+                            DiagnosticNoMapPass noNormalPass(GetDevice(), m_CommonPasses, m_CommandList, DiagnosticNoMapPass::Map::Normal);
+                            noNormalPass.Init(*m_ShaderFactory, tempFramebuffer, *m_View, params);
+                            RenderCompositeView(m_CommandList, m_View.get(), m_ViewPrevious.get(), tempFramebuffer,
+                                *m_OpaqueDrawStrategy, noNormalPass, "SceneNormalMapDiagnostic", false);
+                            temporal_diagnostics::capture_scene_normals(GetDevice(), temporary[2], temporary[0], 2,
+                                renderSize.x, renderSize.y, renderOffset.x, renderOffset.y,
+                                m_RenderTargets->m_GBufferSpecular, m_RenderTargets->m_MotionVectors, m_RenderTargets->m_Depth);
+                            const DiagnosticNoMapPass::Map maps[] = { DiagnosticNoMapPass::Map::Diffuse, DiagnosticNoMapPass::Map::Specular };
+                            for (unsigned map = 0; map < std::size(maps); ++map)
+                            {
+                                for (unsigned target = 0; target < 4; ++target)
+                                    m_CommandList->clearTextureFloat(temporary[target], nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                m_CommandList->clearTextureFloat(temporary[4], nvrhi::AllSubresources, nvrhi::Color(1.f, 0.f, 0.f, 0.f));
+                                DiagnosticNoMapPass noMapPass(GetDevice(), m_CommonPasses, m_CommandList, maps[map]);
+                                noMapPass.Init(*m_ShaderFactory, tempFramebuffer, *m_View, params);
+                                RenderCompositeView(m_CommandList, m_View.get(), m_ViewPrevious.get(), tempFramebuffer,
+                                    *m_OpaqueDrawStrategy, noMapPass, "SceneMaterialMapDiagnostic", false);
+                                temporal_diagnostics::capture_scene_material_map(GetDevice(), temporary[map], map,
+                                    renderSize.x, renderSize.y, renderOffset.x, renderOffset.y, noMapPass.MapCount());
+                            }
+                            normalMapCount = noNormalPass.MapCount();
+                        }
+                        constexpr unsigned idScale = 8;
+                        temporal_diagnostics::begin_scene_subpixel();
+                        for (unsigned index = 0; index < 2; ++index)
+                        {
+                            const unsigned scale = index == 0 ? 1 : idScale;
+                            auto idDesc = sources[0]->GetDesc();
+                            if (index != 0)
+                            {
+                                idDesc.width = renderSize.x * scale;
+                                idDesc.height = renderSize.y * scale;
+                            }
+                            auto coverageDesc = idDesc;
+                            coverageDesc.debugName = "SceneMaterialIdCoverage";
+                            auto coverageTexture = GetDevice()->createTexture(coverageDesc);
+                            idDesc.format = nvrhi::Format::R32_UINT;
+                            idDesc.debugName = "SceneMaterialIdDiagnostic";
+                            auto idTexture = GetDevice()->createTexture(idDesc);
+                            auto depthDesc = sources[4]->GetDesc();
+                            depthDesc.width = idDesc.width;
+                            depthDesc.height = idDesc.height;
+                            depthDesc.debugName = "SceneMaterialIdDepth";
+                            auto idDepth = GetDevice()->createTexture(depthDesc);
+                            if (!coverageTexture || !idTexture || !idDepth)
+                            {
+                                temporal_diagnostics::fail_scene_subpixel("create_targets");
+                                break;
+                            }
+                            FramebufferFactory idFramebuffer(GetDevice());
+                            idFramebuffer.RenderTargets = { coverageTexture, idTexture };
+                            idFramebuffer.DepthTarget = idDepth;
+                            PlanarView idView = *sourceView;
+                            idView.SetViewport(nvrhi::Viewport(float(renderSize.x * scale), float(renderSize.y * scale)));
+                            if (index != 0) idView.SetPixelOffset(float2(0.f, 0.f));
+                            idView.SetMatrices(sourceView->GetViewMatrix(), sourceView->GetProjectionMatrix(false));
+                            DiagnosticMaterialIdPass idPass(GetDevice(), m_CommonPasses, m_CommandList);
+                            GBufferFillPass::CreateParameters idParams;
+                            idParams.enableMotionVectors = true;
+                            idPass.Init(*m_ShaderFactory, idFramebuffer, idView, idParams);
+                            m_CommandList->clearTextureUInt(idTexture, nvrhi::AllSubresources, 0);
+                            m_CommandList->clearTextureFloat(coverageTexture, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                            m_CommandList->clearTextureFloat(idDepth, nvrhi::AllSubresources, nvrhi::Color(1.f, 0.f, 0.f, 0.f));
+                            RenderCompositeView(m_CommandList, &idView, m_ViewPrevious.get(), idFramebuffer,
+                                *m_OpaqueDrawStrategy, idPass, "SceneMaterialIdDiagnostic", false);
+                            if (!temporal_diagnostics::capture_scene_material_ids(GetDevice(), idTexture, index,
+                                    renderSize.x, renderSize.y, scale, m_Scene->GetMaterials()))
+                                break;
+                            if (testSceneNormals && index == 0 &&
+                                !temporal_diagnostics::capture_scene_material_id_depth(GetDevice(), idDepth, renderSize.x, renderSize.y))
+                                break;
+                        }
+                        if (testSceneNormals)
+                        {
+                            std::array<nvrhi::TextureHandle, 8> materialReference;
+                            std::array<nvrhi::ITexture*, 8> materialTextures {};
+                            auto referenceDesc = sources[0]->GetDesc();
+                            referenceDesc.format = nvrhi::Format::RGBA32_FLOAT;
+                            referenceDesc.debugName = "SceneMaterialReference";
+                            bool validReference = true;
+                            for (size_t i = 0; i < materialReference.size(); ++i)
+                            {
+                                materialReference[i] = GetDevice()->createTexture(i == 0 ? sources[0]->GetDesc() : referenceDesc);
+                                materialTextures[i] = materialReference[i];
+                                validReference = validReference && materialTextures[i] != nullptr;
+                            }
+                            auto referenceDepthDesc = sources[4]->GetDesc();
+                            referenceDepthDesc.debugName = "SceneMaterialReferenceDepth";
+                            auto referenceDepth = GetDevice()->createTexture(referenceDepthDesc);
+                            if (!validReference || !referenceDepth)
+                                temporal_diagnostics::fail_scene_subpixel("create_material_reference_targets");
+                            else
+                            {
+                                FramebufferFactory referenceFramebuffer(GetDevice());
+                                referenceFramebuffer.RenderTargets.assign(materialReference.begin(), materialReference.end());
+                                referenceFramebuffer.DepthTarget = referenceDepth;
+                                DiagnosticMaterialReferencePass referencePass(GetDevice(), m_CommonPasses, m_CommandList);
+                                GBufferFillPass::CreateParameters referenceParams;
+                                referenceParams.enableMotionVectors = true;
+                                referencePass.Init(*m_ShaderFactory, referenceFramebuffer, *m_View, referenceParams);
+                                for (auto& target : materialReference)
+                                    m_CommandList->clearTextureFloat(target, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                m_CommandList->clearTextureFloat(referenceDepth, nvrhi::AllSubresources, nvrhi::Color(1.f, 0.f, 0.f, 0.f));
+                                RenderCompositeView(m_CommandList, m_View.get(), m_ViewPrevious.get(), referenceFramebuffer,
+                                    *m_OpaqueDrawStrategy, referencePass, "SceneMaterialReference", false);
+                                temporal_diagnostics::capture_scene_material_reference(GetDevice(), materialTextures.data(), referenceDepth,
+                                    renderSize.x, renderSize.y, m_Scene->GetMaterials());
+                                if (temporal_diagnostics::scene_coverage_test_enabled())
+                                {
+                                    bool primitiveIdsRepresentable = true;
+                                    for (const auto* mesh : m_Scene->GetMeshes())
+                                        if (!mesh || mesh->numIndices > 16777216u)
+                                            primitiveIdsRepresentable = false;
+                                    auto frontColorDesc = sources[0]->GetDesc();
+                                    frontColorDesc.format = nvrhi::Format::RGBA32_FLOAT;
+                                    frontColorDesc.debugName = "SceneFrontAlpha";
+                                    auto frontDepthDesc = sources[4]->GetDesc();
+                                    frontDepthDesc.debugName = "SceneFrontAlphaDepth";
+                                    nvrhi::TextureHandle previousDepth;
+                                    for (unsigned layer = 0; layer < 8; ++layer)
+                                    {
+                                        if (!primitiveIdsRepresentable)
+                                        {
+                                            temporal_diagnostics::fail_scene_subpixel("primitive_id_precision");
+                                            break;
+                                        }
+                                        auto frontColor = GetDevice()->createTexture(frontColorDesc);
+                                        auto frontGradients = GetDevice()->createTexture(frontColorDesc);
+                                        auto frontPositionPrimitive = GetDevice()->createTexture(frontColorDesc);
+                                        auto frontDrawId = GetDevice()->createTexture(frontColorDesc);
+                                        auto frontDepth = GetDevice()->createTexture(frontDepthDesc);
+                                        if (!frontColor || !frontGradients || !frontPositionPrimitive || !frontDrawId || !frontDepth)
+                                        {
+                                            temporal_diagnostics::fail_scene_subpixel("create_front_alpha_targets");
+                                            break;
+                                        }
+                                        FramebufferFactory frontFramebuffer(GetDevice());
+                                        frontFramebuffer.RenderTargets = { frontColor, frontGradients, frontPositionPrimitive, frontDrawId };
+                                        frontFramebuffer.DepthTarget = frontDepth;
+                                        DiagnosticFrontAlphaPass frontPass(GetDevice(), m_CommonPasses, m_CommandList);
+                                        frontPass.SetPreviousDepth(previousDepth);
+                                        if (!frontPass.PrepareDrawIdentity(m_Scene->GetMeshes()))
+                                        {
+                                            temporal_diagnostics::fail_scene_subpixel("prepare_alpha_draw_identity");
+                                            break;
+                                        }
+                                        frontPass.Init(*m_ShaderFactory, frontFramebuffer, *m_View, referenceParams);
+                                        m_CommandList->clearTextureFloat(frontColor, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                        m_CommandList->clearTextureFloat(frontGradients, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                        m_CommandList->clearTextureFloat(frontPositionPrimitive, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                        m_CommandList->clearTextureFloat(frontDrawId, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                        m_CommandList->clearTextureFloat(frontDepth, nvrhi::AllSubresources, nvrhi::Color(1.f, 0.f, 0.f, 0.f));
+                                        RenderCompositeView(m_CommandList, m_View.get(), m_ViewPrevious.get(), frontFramebuffer,
+                                            *m_OpaqueDrawStrategy, frontPass, "SceneFrontAlpha", false, &frontPass);
+                                        if (!frontPass.ValidDraws())
+                                        {
+                                            temporal_diagnostics::fail_scene_subpixel("alpha_draw_identity");
+                                            break;
+                                        }
+                                        temporal_diagnostics::capture_scene_front_alpha(GetDevice(), frontColor, frontDepth,
+                                            frontGradients, frontPositionPrimitive, frontDrawId, frontPass.Draws(), frontPass.Groups(),
+                                            renderSize.x, renderSize.y, m_Scene->GetMaterials(), previousDepth, layer);
+                                        previousDepth = frontDepth;
+                                    }
+                                    auto coverageColor = GetDevice()->createTexture(sources[0]->GetDesc());
+                                    auto coverageIdDesc = sources[0]->GetDesc();
+                                    coverageIdDesc.format = nvrhi::Format::R32_UINT;
+                                    coverageIdDesc.debugName = "SceneNoAlphaCoverageId";
+                                    auto coverageId = GetDevice()->createTexture(coverageIdDesc);
+                                    auto coverageDepth = GetDevice()->createTexture(frontDepthDesc);
+                                    if (!coverageColor || !coverageId || !coverageDepth)
+                                        temporal_diagnostics::fail_scene_subpixel("create_no_alpha_coverage_targets");
+                                    else
+                                    {
+                                        FramebufferFactory coverageFramebuffer(GetDevice());
+                                        coverageFramebuffer.RenderTargets = { coverageColor, coverageId };
+                                        coverageFramebuffer.DepthTarget = coverageDepth;
+                                        DiagnosticNoAlphaCoveragePass coveragePass(GetDevice(), m_CommonPasses, m_CommandList);
+                                        coveragePass.Init(*m_ShaderFactory, coverageFramebuffer, *m_View, referenceParams);
+                                        m_CommandList->clearTextureFloat(coverageColor, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                        m_CommandList->clearTextureUInt(coverageId, nvrhi::AllSubresources, 0);
+                                        m_CommandList->clearTextureFloat(coverageDepth, nvrhi::AllSubresources, nvrhi::Color(1.f, 0.f, 0.f, 0.f));
+                                        RenderCompositeView(m_CommandList, m_View.get(), m_ViewPrevious.get(), coverageFramebuffer,
+                                            *m_OpaqueDrawStrategy, coveragePass, "SceneNoAlphaCoverage", false);
+                                        temporal_diagnostics::capture_scene_no_alpha_coverage(GetDevice(), coverageDepth,
+                                            renderSize.x, renderSize.y);
+                                    }
+                                }
+                            }
+                        }
+                        if (testSceneNormals)
+                            temporal_diagnostics::capture_scene_normals(GetDevice(), m_RenderTargets->m_GBufferNormals,
+                                m_RenderTargets->m_GBufferDiffuse, 3, renderSize.x, renderSize.y,
+                                renderOffset.x, renderOffset.y, m_RenderTargets->m_GBufferSpecular, m_RenderTargets->m_MotionVectors,
+                                m_RenderTargets->m_Depth, normalMapCount);
+                        temporal_diagnostics::capture_scene_jitter(GetDevice(), m_RenderTargets->m_GBufferDiffuse, 5,
+                            renderSize.x, renderSize.y, renderOffset.x, renderOffset.y);
+                    }
+                }
+            }
+        }
         if (m_ui.DiagnosticObjectIds)
         {
             const auto* view = m_View->GetChildView(ViewType::PLANAR, 0);
@@ -1331,6 +1820,11 @@ public:
                                                m_DiagnosticTimedStep, m_DiagnosticElapsedMs, diagnosticReset,
                                                diagnosticCut, diagnosticRecovery, m_DiagnosticFrameIntervalNs,
                                                m_DiagnosticAnimationDeltaSeconds);
+            temporal_diagnostics::log_gbuffer(GetDevice(), m_RenderTargets->m_GBufferDiffuse,
+                m_RenderTargets->m_GBufferSpecular, m_RenderTargets->m_GBufferNormals,
+                m_RenderTargets->m_MotionVectors, renderSize.x, renderSize.y, renderOffset.x, renderOffset.y);
+            temporal_diagnostics::verify_gbuffer_reference(GetDevice(), m_ShaderFactory.get());
+            temporal_diagnostics::verify_scene_mips(GetDevice(), m_ShaderFactory.get(), m_Scene->GetMaterials());
         }
 #endif
         if ((m_ui.AntiAliasingMode == UIData::AntiAliasingMode::TEMPORAL) ||
@@ -1366,10 +1860,13 @@ public:
             {
 #if USE_DX11
                 if (GetDevice()->getGraphicsAPI() == nvrhi::GraphicsAPI::D3D11)
+                {
                     temporal_diagnostics::log_taa(GetDevice(), m_RenderTargets->m_HdrColor, m_RenderTargets->m_ResolvedColor,
                         m_RenderTargets->m_Depth, m_RenderTargets->m_MotionVectors,
                         m_RenderTargets->m_TemporalFeedback1, m_RenderTargets->m_TemporalFeedback2,
-                        renderSize.x, renderSize.y, renderOffset.x, renderOffset.y);
+                        renderSize.x, renderSize.y, renderOffset.x, renderOffset.y, m_PreviousViewsValid);
+                    temporal_diagnostics::begin_taa_history_test(GetDevice(), m_RenderTargets->m_TemporalFeedback1, m_RenderTargets->m_TemporalFeedback2);
+                }
 #endif
                 m_TemporalAntiAliasingPass->TemporalResolve(m_CommandList, m_ui.TemporalAntiAliasingParams, m_PreviousViewsValid, *m_View, m_PreviousViewsValid ? *m_ViewPrevious : *m_View);
 #if USE_DX11
@@ -1377,6 +1874,12 @@ public:
                 {
                     temporal_diagnostics::log_taa_bindings(GetDevice(), m_RenderTargets->m_MotionVectors,
                         m_RenderTargets->m_TemporalFeedback1, m_RenderTargets->m_TemporalFeedback2);
+                    temporal_diagnostics::finish_taa_history_test(GetDevice());
+                    if (temporal_diagnostics::begin_taa_influence_test(GetDevice(), m_RenderTargets->m_ResolvedColor, m_PreviousViewsValid))
+                    {
+                        m_TemporalAntiAliasingPass->TemporalResolve(m_CommandList, m_ui.TemporalAntiAliasingParams, m_PreviousViewsValid, *m_View, m_PreviousViewsValid ? *m_ViewPrevious : *m_View);
+                        temporal_diagnostics::finish_taa_influence_test(GetDevice());
+                    }
                     temporal_diagnostics::verify_taa_gpu_completion(GetDevice());
                     temporal_diagnostics::verify_taa_gpu_pipeline(GetDevice());
                     temporal_diagnostics::verify_multiple_swapchains(GetDevice());
@@ -1403,12 +1906,12 @@ public:
             if (m_ui.AntiAliasingMode == UIData::AntiAliasingMode::DLSS && temporal_diagnostics::enabled(GetDevice()))
             {
                 temporal_diagnostics::verify_dlss_consumer(GetDevice(), postResolveColor, m_RenderTargets->m_LdrColor);
-                if (temporal_diagnostics::begin_tonemap_influence_test(GetDevice(), postResolveColor, m_RenderTargets->m_LdrColor))
+                if (temporal_diagnostics::begin_output_influence_test(GetDevice(), postResolveColor, m_RenderTargets->m_LdrColor))
                 {
                     m_ToneMappingPass->Render(m_CommandList, m_ui.ToneMappingParams, *m_TonemappingView, postResolveColor);
-                    temporal_diagnostics::restore_tonemap_influence_source(GetDevice(), postResolveColor, m_RenderTargets->m_LdrColor);
+                    temporal_diagnostics::restore_output_influence_source(GetDevice(), postResolveColor, m_RenderTargets->m_LdrColor);
                     m_ToneMappingPass->Render(m_CommandList, m_ui.ToneMappingParams, *m_TonemappingView, postResolveColor);
-                    temporal_diagnostics::finish_tonemap_influence_test(GetDevice(), m_RenderTargets->m_LdrColor);
+                    temporal_diagnostics::finish_output_influence_test(GetDevice(), m_RenderTargets->m_LdrColor);
                 }
             }
 #endif
@@ -1423,7 +1926,19 @@ public:
         m_CommonPasses->BlitTexture(m_CommandList, framebuffer, windowViewport, box2(0.f, 1.f), finalTonemappedColor, box2(0.f, 1.f));
 
 #if USE_DX11
-        if (m_ui.AntiAliasingMode == UIData::AntiAliasingMode::DLSS && temporal_diagnostics::enabled(GetDevice()))
+        if (!preTonemapping && m_ui.AntiAliasingMode == UIData::AntiAliasingMode::DLSS &&
+            temporal_diagnostics::enabled(GetDevice()))
+        {
+            temporal_diagnostics::verify_dlss_consumer(GetDevice(), finalTonemappedColor, framebufferTexture);
+            if (temporal_diagnostics::begin_output_influence_test(GetDevice(), finalTonemappedColor, framebufferTexture))
+            {
+                m_CommonPasses->BlitTexture(m_CommandList, framebuffer, windowViewport, box2(0.f, 1.f), finalTonemappedColor, box2(0.f, 1.f));
+                temporal_diagnostics::restore_output_influence_source(GetDevice(), finalTonemappedColor, framebufferTexture);
+                m_CommonPasses->BlitTexture(m_CommandList, framebuffer, windowViewport, box2(0.f, 1.f), finalTonemappedColor, box2(0.f, 1.f));
+                temporal_diagnostics::finish_output_influence_test(GetDevice(), framebufferTexture);
+            }
+        }
+        if (preTonemapping && m_ui.AntiAliasingMode == UIData::AntiAliasingMode::DLSS && temporal_diagnostics::enabled(GetDevice()))
             temporal_diagnostics::verify_combined_diagnostics(GetDevice(), finalTonemappedColor, framebufferTexture);
 #endif
         m_ToneMappingPass->SaveCurrentState(m_CommandList);
@@ -1502,6 +2017,10 @@ bool ProcessCommandLine(DeviceCreationParameters& deviceParams, UIData& uiData, 
             else if (!lstrcmpW(szArglist[i], L"-diagnostic-camera"))
             {
                 uiData.DiagnosticCameraMotion = true;
+            }
+            else if (!lstrcmpW(szArglist[i], L"-diagnostic-ldr"))
+            {
+                uiData.PreTonemapping = false;
             }
             else if (!lstrcmpW(szArglist[i], L"-diagnostic-dxgi-adapter"))
             {

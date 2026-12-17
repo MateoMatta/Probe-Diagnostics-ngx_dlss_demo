@@ -1,0 +1,92 @@
+Texture2D<float4> image : register(t0);
+StructuredBuffer<float4> requests : register(t1);
+SamplerState linearSampler : register(s0);
+SamplerState anisotropicSampler : register(s1);
+SamplerState pointMipSampler : register(s2);
+SamplerState anisotropic1Sampler : register(s3);
+SamplerState anisotropic4Sampler : register(s4);
+SamplerState anisotropic8Sampler : register(s5);
+SamplerState anisotropicClampSampler : register(s6);
+SamplerState anisotropicBiasSampler : register(s7);
+SamplerState linearBiasSampler : register(s8);
+SamplerState anisotropicLodClampSampler : register(s9);
+
+struct Samples
+{
+    float4 linearValue;
+    float4 anisotropicValue;
+    float4 pointMipValue;
+    float4 anisotropic1Value;
+    float4 anisotropic4Value;
+    float4 anisotropic8Value;
+    float4 gradientLinearValue;
+    float4 gradientAnisotropicValue;
+    float4 gradientElongatedValue;
+    float4 gradientIsotropicRotated;
+    float4 gradientX8;
+    float4 gradientY8;
+    float4 gradientDiagonalPositive8;
+    float4 gradientDiagonalNegative8;
+    float4 gradientInfo;
+    float4 gradientNudgeUp;
+    float4 gradientNudgeDown;
+    float4 gradientNudgeInfo;
+    float4 aspectAxisHigh;
+    float4 aspectDiagonalHigh;
+    float4 aspectAxisOther;
+    float4 aspectDiagonalOther;
+    float4 anisotropicClampValue;
+    float4 anisotropicBiasValue;
+    float4 linearBiasValue;
+    float4 anisotropicLodClampValue;
+};
+RWStructuredBuffer<Samples> results : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    float4 request = requests[id.x];
+    results[id.x].linearValue = image.SampleLevel(linearSampler, request.xy, request.z);
+    results[id.x].anisotropicValue = image.SampleLevel(anisotropicSampler, request.xy, request.z);
+    results[id.x].pointMipValue = image.SampleLevel(pointMipSampler, request.xy, request.z);
+    results[id.x].anisotropic1Value = image.SampleLevel(anisotropic1Sampler, request.xy, request.z);
+    results[id.x].anisotropic4Value = image.SampleLevel(anisotropic4Sampler, request.xy, request.z);
+    results[id.x].anisotropic8Value = image.SampleLevel(anisotropic8Sampler, request.xy, request.z);
+    results[id.x].anisotropicClampValue = image.SampleLevel(anisotropicClampSampler, request.xy, request.z);
+    results[id.x].anisotropicBiasValue = image.SampleLevel(anisotropicBiasSampler, request.xy, request.z);
+    results[id.x].linearBiasValue = image.SampleLevel(linearBiasSampler, request.xy, request.z);
+    results[id.x].anisotropicLodClampValue = image.SampleLevel(anisotropicLodClampSampler, request.xy, request.z);
+    uint width, height, levels;
+    image.GetDimensions(0, width, height, levels);
+    float gradient = request.w > 0.0 ? request.w : exp2(request.z);
+    float2 dx = float2(gradient / width, 0.0);
+    float2 dy = float2(0.0, gradient / height);
+    results[id.x].gradientLinearValue = image.SampleGrad(linearSampler, request.xy, dx, dy);
+    results[id.x].gradientAnisotropicValue = image.SampleGrad(anisotropicSampler, request.xy, dx, dy);
+    results[id.x].gradientElongatedValue = image.SampleGrad(anisotropicSampler, request.xy, dx, dy / 4.0);
+    float2 diagonalX = float2(dx.x, dy.y) * 0.7071067811865475;
+    float2 diagonalY = float2(-dx.x, dy.y) * 0.7071067811865475;
+    results[id.x].gradientIsotropicRotated = image.SampleGrad(anisotropicSampler, request.xy, diagonalX, diagonalY);
+    float4 x2 = image.SampleGrad(anisotropicSampler, request.xy, dx * 2.0, dy);
+    float4 x4 = image.SampleGrad(anisotropicSampler, request.xy, dx * 4.0, dy);
+    float4 x8 = image.SampleGrad(anisotropicSampler, request.xy, dx * 8.0, dy);
+    float4 x16 = image.SampleGrad(anisotropicSampler, request.xy, dx * 16.0, dy);
+    float4 d2 = image.SampleGrad(anisotropicSampler, request.xy, diagonalX * 2.0, diagonalY);
+    float4 d4 = image.SampleGrad(anisotropicSampler, request.xy, diagonalX * 4.0, diagonalY);
+    float4 d8 = image.SampleGrad(anisotropicSampler, request.xy, diagonalX * 8.0, diagonalY);
+    float4 d16 = image.SampleGrad(anisotropicSampler, request.xy, diagonalX * 16.0, diagonalY);
+    results[id.x].gradientX8 = x8;
+    results[id.x].gradientY8 = image.SampleGrad(anisotropicSampler, request.xy, dy * 8.0, dx);
+    results[id.x].gradientDiagonalPositive8 = d8;
+    results[id.x].gradientDiagonalNegative8 = image.SampleGrad(anisotropicSampler, request.xy, diagonalY * 8.0, diagonalX);
+    results[id.x].gradientInfo = float4(gradient, log2(gradient), dx.x, diagonalX.x);
+    float scaleUp = exp2(1.0 / 4096.0);
+    float scaleDown = exp2(-1.0 / 4096.0);
+    results[id.x].gradientNudgeUp = image.SampleGrad(anisotropicSampler, request.xy, dx * scaleUp, dy * scaleUp);
+    results[id.x].gradientNudgeDown = image.SampleGrad(anisotropicSampler, request.xy, dx * scaleDown, dy * scaleDown);
+    results[id.x].gradientNudgeInfo = float4(dx.x * scaleUp, dx.x * scaleDown, scaleUp, scaleDown);
+    results[id.x].aspectAxisHigh = float4(x2.g, x4.g, x8.g, x16.g);
+    results[id.x].aspectDiagonalHigh = float4(d2.g, d4.g, d8.g, d16.g);
+    results[id.x].aspectAxisOther = float4(x2.b, x4.b, x8.b, x16.b);
+    results[id.x].aspectDiagonalOther = float4(d2.b, d4.b, d8.b, d16.b);
+}

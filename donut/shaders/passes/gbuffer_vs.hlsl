@@ -31,12 +31,22 @@ void main(
 )
 {
     float3x4 instanceMatrix = float3x4(i_instanceMatrix0, i_instanceMatrix1, i_instanceMatrix2);
+    float3 row0 = i_instanceMatrix0.xyz;
+    float3 row1 = i_instanceMatrix1.xyz;
+    float3 row2 = i_instanceMatrix2.xyz;
+    float3x3 cofactors = float3x3(cross(row1, row2), cross(row2, row0), cross(row0, row1));
+    float determinant = dot(row0, cross(row1, row2));
+    // Singular transforms have no inverse; retain the previous behavior for them.
+    float3x3 normalMatrix = float3x3(row0, row1, row2);
+    if (determinant != 0.0)
+        normalMatrix = cofactors / determinant;
 
     o_vtx = i_vtx;
     o_vtx.m_pos = mul(instanceMatrix, float4(i_vtx.m_pos, 1.0)).xyz;
-    o_vtx.m_normal = mul(instanceMatrix, float4(i_vtx.m_normal, 0)).xyz;
-    o_vtx.m_tangent = mul(instanceMatrix, float4(i_vtx.m_tangent, 0)).xyz;
-    o_vtx.m_bitangent = mul(instanceMatrix, float4(i_vtx.m_bitangent, 0)).xyz;
+    // These three vectors form the basis used to reconstruct normal-map normals.
+    o_vtx.m_normal = mul(normalMatrix, i_vtx.m_normal);
+    o_vtx.m_tangent = mul(normalMatrix, i_vtx.m_tangent);
+    o_vtx.m_bitangent = mul(normalMatrix, i_vtx.m_bitangent);
 #if MOTION_VECTORS
     float3x4 prevInstanceMatrix = float3x4(i_prevInstanceMatrix0, i_prevInstanceMatrix1, i_prevInstanceMatrix2);
     o_prevWorldPos = mul(prevInstanceMatrix, float4(i_vtx.m_pos, 1.0)).xyz;

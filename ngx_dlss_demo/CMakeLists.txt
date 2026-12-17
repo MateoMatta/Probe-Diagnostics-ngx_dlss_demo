@@ -8,7 +8,7 @@ if(DONUT_WITH_DX11 OR DONUT_WITH_DX12)
 endif()
 
 if(DONUT_WITH_DX11)
-    target_link_libraries(ngx_dlss_demo d3d11 d3dcompiler)
+    target_link_libraries(ngx_dlss_demo d3d11 d3dcompiler advapi32)
 endif()
 
 if (NOT DONUT_WITH_NGX)

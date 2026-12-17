@@ -36,6 +36,13 @@ namespace donut::render
         virtual void SetupInputBuffers(const engine::BufferGroup* buffers, nvrhi::GraphicsState& state) = 0;
     };
 
+    class IGeometryDrawObserver
+    {
+    public:
+        virtual void BeforeDraw(nvrhi::ICommandList* commandList, const engine::Material* material,
+                                const engine::BufferGroup* buffers, const nvrhi::DrawArguments& args) = 0;
+    };
+
     void RenderView(
         nvrhi::ICommandList* commandList, 
         const engine::IView* view, 
@@ -44,7 +51,8 @@ namespace donut::render
         const engine::MeshInstance* const* pMeshInstances,
         size_t numMeshInstances,
         IGeometryPass& pass,
-        bool materialEvents = false);
+        bool materialEvents = false,
+        IGeometryDrawObserver* observer = nullptr);
 
     void RenderCompositeView(
         nvrhi::ICommandList* commandList,
@@ -54,5 +62,6 @@ namespace donut::render
         BasicDrawStrategy& drawStrategy,
         IGeometryPass& pass,
         const char* passEvent = nullptr,
-        bool materialEvents = false);
+        bool materialEvents = false,
+        IGeometryDrawObserver* observer = nullptr);
 }

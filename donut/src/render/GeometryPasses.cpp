@@ -28,7 +28,8 @@ void donut::render::RenderView(
     const MeshInstance* const* pMeshInstances,
     size_t numMeshInstances,
     IGeometryPass& pass, 
-    bool materialEvents)
+    bool materialEvents,
+    IGeometryDrawObserver* observer)
 {
     pass.PrepareForView(commandList, view, viewPrev);
 
@@ -47,7 +48,7 @@ void donut::render::RenderView(
     nvrhi::DrawArguments currentDraw;
     currentDraw.instanceCount = 0;
 
-    auto flushDraw = [commandList, materialEvents, &currentDraw, &eventMaterial](const Material* material)
+    auto flushDraw = [commandList, materialEvents, observer, &currentDraw, &eventMaterial, &lastBuffers](const Material* material)
     {
         if (currentDraw.instanceCount == 0)
             return;
@@ -68,6 +69,8 @@ void donut::render::RenderView(
             }
         }
 
+        if (observer)
+            observer->BeforeDraw(commandList, material, lastBuffers, currentDraw);
         commandList->drawIndexed(currentDraw);
         currentDraw.instanceCount = 0;
     };
@@ -120,7 +123,7 @@ void donut::render::RenderView(
             args.startIndexLocation = mesh->indexOffset;
             args.startInstanceLocation = instance->instanceOffset;
 
-            if (currentDraw.instanceCount > 0 && currentDraw.startIndexLocation == args.startIndexLocation && currentDraw.startInstanceLocation + currentDraw.instanceCount == args.startInstanceLocation)
+            if (!observer && currentDraw.instanceCount > 0 && currentDraw.startIndexLocation == args.startIndexLocation && currentDraw.startInstanceLocation + currentDraw.instanceCount == args.startInstanceLocation)
             {
                 currentDraw.instanceCount += 1;
             }
@@ -147,7 +150,8 @@ void donut::render::RenderCompositeView(
     BasicDrawStrategy& drawStrategy,
     IGeometryPass& pass, 
     const char* passEvent, 
-    bool materialEvents)
+    bool materialEvents,
+    IGeometryDrawObserver* observer)
 {
     if (passEvent)
         commandList->beginMarker(passEvent);
@@ -173,7 +177,7 @@ void donut::render::RenderCompositeView(
 
         nvrhi::IFramebuffer* framebuffer = framebufferFactory.GetFramebuffer(*view);
 
-        RenderView(commandList, view, viewPrev, framebuffer, instancesToDraw.data(), instancesToDraw.size(), pass, materialEvents);
+        RenderView(commandList, view, viewPrev, framebuffer, instancesToDraw.data(), instancesToDraw.size(), pass, materialEvents, observer);
     }
 
     if (passEvent)

@@ -358,6 +358,8 @@ bool NGXWrapper::InitializeDLSSFeatures(dm::int2 optimalRenderSize, dm::int2 dis
     {
         ID3D11DeviceContext* deviceContext = m_Device->getNativeObject(nvrhi::ObjectTypes::D3D11_DeviceContext);
 
+        temporal_diagnostics::log_dlss_create_flags(static_cast<unsigned>(DlssCreateParams.InFeatureCreateFlags),
+            (DlssCreateParams.InFeatureCreateFlags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0);
         // Actually create the features
         ResultDLSS = NGX_D3D11_CREATE_DLSS_EXT(deviceContext, &m_dlssFeature, m_ngxParameters, &DlssCreateParams);
 
@@ -675,11 +677,16 @@ void NGXWrapper::EvaluateSuperSampling(nvrhi::ICommandList* commandList,
 
                 temporal_diagnostics::log_dlss_inputs(d3dcontext, unresolvedColorResource, resolvedColorResource, depthResource,
                     motionVectorsResource, exposureResource, renderingSize.Width, renderingSize.Height,
-                    renderingOffset.X, renderingOffset.Y, jitterOffset.x, jitterOffset.y, mVScale.x, mVScale.y,
+                    renderingOffset.X, renderingOffset.Y, D3D11DlssEvalParams.InJitterOffsetX,
+                    D3D11DlssEvalParams.InJitterOffsetY, mVScale.x, mVScale.y,
                     Reset != 0);
+                temporal_diagnostics::log_jitter_projection(d3dcontext, view, renderingSize.Width, renderingSize.Height,
+                    D3D11DlssEvalParams.InJitterOffsetX, D3D11DlssEvalParams.InJitterOffsetY);
                 const bool outputTest = temporal_diagnostics::prepare_dlss_output_test(d3dcontext, resolvedColorResource);
                 Result = NGX_D3D11_EVALUATE_DLSS_EXT(d3dcontext, m_dlssFeature, m_ngxParameters, &D3D11DlssEvalParams);
                 temporal_diagnostics::log_dlss_result(static_cast<unsigned>(Result));
+                temporal_diagnostics::verify_dlss_gpu_pipeline(d3dcontext, resolvedColorResource, !NVSDK_NGX_FAILED(Result));
+                temporal_diagnostics::verify_dlss_resize_gpu(d3dcontext, resolvedColorResource, !NVSDK_NGX_FAILED(Result));
                 if (outputTest)
                     temporal_diagnostics::verify_dlss_output_test(d3dcontext, resolvedColorResource, !NVSDK_NGX_FAILED(Result));
 
