@@ -271,3 +271,20 @@ The GPU pipeline test polls each event query immediately with `D3D11_ASYNC_GETDA
 export DISPLAY=:0
 ./ngx_dlss_demo/ngx_dlss_demo -vulkan -w 1920 -h 1080
 ```
+
+## HOW TO
+**I. Push changes in the NGX DLSS Demo**
+
+#General location from Optiscaler as ReShade Addon to access NGX DLSS Demo folder
+```bash
+cd external/Probe-Diagnostics-ngx_dlss_demo
+git checkout main
+git add .
+git commit -m "Description_for_changes_in_the_demo"
+git push origin main
+```
+
+#Particular location from Optiscaler as ReShade Addon to access NGX DLSS Demo folder
+```bash
+cd C:\Users\USER\Documents\Optiscaler_as_ReShade_Addon\OptiScaler-as-ReShade-Addon-32-64bits\external\Probe-Diagnostics-ngx_dlss_demo; git checkout main; git add .; git commit -m "Description_for_changes_in_the_demo"; git push origin main
+```
