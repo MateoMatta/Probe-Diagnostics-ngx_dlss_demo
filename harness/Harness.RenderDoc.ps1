@@ -4,13 +4,19 @@
 # results folder: exe + non-ReShade DLLs only; the shader search walks up to <run>\donut\shaders\dxbc), with RenderDoc loaded
 # in-process by the demo (-diagnostic-renderdoc-capture-frame N, renderdoc_app.h API; renderdoccmd cannot target a frame number).
 # The .rdc is written next to the case results. Asserts RDC_CAPTURE frame=<N> rdc_bytes>0 events>0 reshade_loaded=0; opens the
-# capture with qrenderdoc --python tools\renderdoc_list_events.py. Any failure (e.g. frame never reached) -> FAIL + exit 1.
+# capture with qrenderdoc --python tools\renderdoc_list_events.py. E1.7b: with -RenderDocIdentityOracle it also runs
+# tools\renderdoc_identity_oracle.py and fails on any IDENTITY_ORACLE mismatch. Any failure (e.g. frame never reached) -> FAIL + exit 1.
 if ($RenderDocCaptureOnly) {
     if ($Replay) { throw '-RenderDocCaptureOnly cannot be combined with -ReplayDir' }
     foreach ($boundName in $PSBoundParameters.Keys) {
         if ($boundName -ne 'RenderDocCaptureOnly' -and $boundName -match 'Only$|^Scene|^GBufferIdentityOff$|^IdentityHashReferenceLog$|^StressFps$|^DiagnosticHideDlss$') {
             throw "-RenderDocCaptureOnly cannot be combined with -$boundName"
         }
+    }
+    if ($RenderDocIdentityOracle) {
+        if ($RenderDocControlNoCapture) { throw '-RenderDocIdentityOracle cannot be combined with -RenderDocControlNoCapture' }
+        if ($RenderDocAaMode -ne 'temporal') { throw '-RenderDocIdentityOracle needs -RenderDocAaMode temporal (NGX does not start under RenderDoc)' }
+        if (-not $RenderDocIdentitySample -or -not (Test-Path -LiteralPath $RenderDocIdentitySample -PathType Leaf)) { throw "-RenderDocIdentityOracle needs -RenderDocIdentitySample <gbuffer-identity-sample.txt> (got '$RenderDocIdentitySample')" }
     }
     $rdControl = [bool]$RenderDocControlNoCapture
     $rdLodArgument = ''
@@ -231,7 +237,46 @@ if ($RenderDocCaptureOnly) {
         Write-Output "RDC_CAPTURE frame=$RenderDocFrame rdc_bytes=$($rdcItem.Length) events=$rdEventCount draws=$rdDrawCount reshade_loaded=$rdReshadeLoaded renderdoc_loaded=$([int]($rdRenderDocModules.Count -gt 0)) aa_mode=$RenderDocAaMode render=${RenderDocWidth}x$RenderDocHeight ngx_evaluations=$rdNgx$rdJitterText sha256=$rdcHash path=$rdcPath"
         if ($rdReshadeLoaded -ne 0) { throw "$($rdCase.Name): ReShade/OptiScaler present in the capture run (modules=$($rdReshadeModules.Count) logs=$($rdReshadeLogs.Count))" }
         if ($rdEventCount -le 0) { throw "$($rdCase.Name): capture has no events" }
+        # E1.7b: identity oracle (qrenderdoc --python tools\renderdoc_identity_oracle.py) on the capture just taken.
+        $rdOracleFailure = ''
+        if ($RenderDocIdentityOracle) {
+            $rdOracleScript = Join-Path $DemoRoot 'tools\renderdoc_identity_oracle.py'
+            if (-not (Test-Path -LiteralPath $rdOracleScript -PathType Leaf)) { throw "Missing oracle script: $rdOracleScript" }
+            $rdOracleLog = Join-Path $rdCaseDirectory 'identity-oracle.txt'
+            $rdOraclePixels = Join-Path $rdCaseDirectory 'identity-oracle-pixels.txt'
+            $rdOracleMismatches = Join-Path $rdCaseDirectory 'identity-oracle-mismatches.txt'
+            [Environment]::SetEnvironmentVariable('OPTISCALER_RDC_FILE', $rdcPath, 'Process')
+            [Environment]::SetEnvironmentVariable('OPTISCALER_RDC_OUT', $rdOracleLog, 'Process')
+            [Environment]::SetEnvironmentVariable('OPTISCALER_ORACLE_SAMPLE', $RenderDocIdentitySample, 'Process')
+            [Environment]::SetEnvironmentVariable('OPTISCALER_ORACLE_PIXELS_OUT', $rdOraclePixels, 'Process')
+            [Environment]::SetEnvironmentVariable('OPTISCALER_ORACLE_MISMATCH_OUT', $rdOracleMismatches, 'Process')
+            [Environment]::SetEnvironmentVariable('OPTISCALER_ORACLE_MUTATION', $RenderDocOracleMutation, 'Process')
+            $rdOracleProc = Start-Process -FilePath (Join-Path $RenderDocDir 'qrenderdoc.exe') -ArgumentList "--python `"$rdOracleScript`"" -PassThru
+            $rdOracleWatch = [Diagnostics.Stopwatch]::StartNew()
+            while ($rdOracleWatch.Elapsed.TotalSeconds -lt 900) {
+                if ((Test-Path -LiteralPath $rdOracleLog -PathType Leaf) -and @(Select-String -LiteralPath $rdOracleLog -Pattern '^ORACLE_DONE' -Quiet)) { break }
+                $rdOracleProc.Refresh(); if ($rdOracleProc.HasExited) { break }
+                Start-Sleep -Milliseconds 500
+            }
+            Start-Sleep -Milliseconds 500
+            $rdOracleProc.Refresh()
+            if (-not $rdOracleProc.HasExited) { Stop-Process -Id $rdOracleProc.Id -Force -ErrorAction SilentlyContinue }
+            foreach ($rdOracleVar in @('OPTISCALER_ORACLE_SAMPLE', 'OPTISCALER_ORACLE_PIXELS_OUT', 'OPTISCALER_ORACLE_MISMATCH_OUT', 'OPTISCALER_ORACLE_MUTATION')) { [Environment]::SetEnvironmentVariable($rdOracleVar, $null, 'Process') }
+            if (-not (Test-Path -LiteralPath $rdOracleLog -PathType Leaf)) { throw "$($rdCase.Name): qrenderdoc produced no oracle log" }
+            $rdOracleLines = @(Get-Content -LiteralPath $rdOracleLog)
+            $rdOracleErrors = @($rdOracleLines | Where-Object { $_ -match '^ORACLE_ERROR' })
+            if ($rdOracleErrors.Count) { throw "$($rdCase.Name): $($rdOracleErrors[0])" }
+            $rdOracleResult = @($rdOracleLines | Where-Object { $_ -match '^IDENTITY_ORACLE ' })
+            if ($rdOracleResult.Count -ne 1) { throw "$($rdCase.Name): oracle log has $($rdOracleResult.Count) IDENTITY_ORACLE lines" }
+            Write-Output "$($rdOracleResult[0]) sample=$RenderDocIdentitySample mismatches_file=$rdOracleMismatches pixels_file=$rdOraclePixels"
+            if ($rdOracleResult[0] -notmatch 'compared=(\d+) draw_mismatches=(\d+) prim_mismatches=(\d+) unresolved=(\d+)') { throw "$($rdCase.Name): cannot parse $($rdOracleResult[0])" }
+            $rdCompared = [int]$Matches[1]; $rdDrawMis = [int]$Matches[2]; $rdPrimMis = [int]$Matches[3]; $rdUnresolved = [int]$Matches[4]
+            if ($rdDrawMis -ne 0 -or $rdPrimMis -ne 0 -or $rdUnresolved -ne 0 -or $rdCompared -lt $RenderDocOracleMinCompared) {
+                $rdOracleFailure = "$($rdCase.Name): IDENTITY_ORACLE failed (compared=$rdCompared draw_mismatches=$rdDrawMis prim_mismatches=$rdPrimMis unresolved=$rdUnresolved, minimum compared $RenderDocOracleMinCompared, mutation=$RenderDocOracleMutation)"
+            }
+        }
         if ($rdEquivFailure) { throw $rdEquivFailure }
+        if ($rdOracleFailure) { throw $rdOracleFailure }
         $rdPassed = $true
         Write-Output "PASS $($rdCase.Name) pid=$($rdProcess.Id) rdc_bytes=$($rdcItem.Length) events=$rdEventCount"
         }
@@ -255,7 +300,7 @@ if ($RenderDocCaptureOnly) {
             }
         }
         foreach ($name in $environmentNames) { [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process') }
-        foreach ($name in @('OPTISCALER_RDC_FILE', 'OPTISCALER_RDC_OUT')) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
+        foreach ($name in @('OPTISCALER_RDC_FILE', 'OPTISCALER_RDC_OUT', 'OPTISCALER_ORACLE_SAMPLE', 'OPTISCALER_ORACLE_PIXELS_OUT', 'OPTISCALER_ORACLE_MISMATCH_OUT', 'OPTISCALER_ORACLE_MUTATION')) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
     }
     Write-Phase "phase=summary passed=$([int]$rdPassed) failed=$([int](-not $rdPassed))"
     Write-Output "HARNESS_SUMMARY passed=$([int]$rdPassed) failed=$([int](-not $rdPassed))"

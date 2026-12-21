@@ -97,6 +97,17 @@ param(
     [ValidateRange(64, 7680)][int]$RenderDocLodDisplayWidth = 640,
     [string]$RenderDocGBufferReferenceLog = '',
     [switch]$RenderDocControlNoCapture,
+    # E1.7b: -RenderDocIdentityOracle = the RenderDoc capture above PLUS tools\renderdoc_identity_oracle.py (qrenderdoc --python): for every
+    # forward-view row of -RenderDocIdentitySample (a gbuffer-identity-sample.txt from an E1.6 identity run at the same frame / render
+    # size / jitter) PixelHistory on the G-buffer slot-0 target and depth finds the last passing GBufferFill draw + SV_PrimitiveID, the
+    # draw identity hash is rebuilt from the bound buffers / draw arguments / material constants with the E1.6 definition and compared.
+    # Prints IDENTITY_ORACLE compared=N draw_mismatches=M prim_mismatches=K unresolved=U; FAILs if any mismatch / unresolved or
+    # compared < -RenderDocOracleMinCompared. -RenderDocOracleMutation perturbs the COMPARISON INPUT only (None | ShiftX = query x+1 |
+    # SwapHash = swap the expected hash of two rows); each mutation must FAIL. Files: identity-oracle-{pixels,mismatches}.txt.
+    [switch]$RenderDocIdentityOracle,
+    [string]$RenderDocIdentitySample = '',
+    [ValidateSet('None', 'ShiftX', 'SwapHash')][string]$RenderDocOracleMutation = 'None',
+    [ValidateRange(1, 100000)][int]$RenderDocOracleMinCompared = 300,
     [string]$RenderDocDir = 'C:\Program Files\RenderDoc',
     [switch]$StressFps,
     [switch]$ContinueOnError,
@@ -109,6 +120,8 @@ param(
 
 # E1.12: mechanical extraction. The body of V2 now lives in dot-sourced parts under .\harness\ (run in THIS script scope, so
 # $script: variables, $PSBoundParameters and the case loop behave exactly as in the monolith). Archived V2: archive\dx11-diagnostic-harness-V2.ps1.
+# E1.7b: the oracle is the capture run plus an analysis step (Harness.RenderDoc.ps1 handles both).
+if ($RenderDocIdentityOracle) { $RenderDocCaptureOnly = [switch]::Present }
 $DemoRoot = $PSScriptRoot
 $HarnessParts = Join-Path $PSScriptRoot 'harness'
 . (Join-Path $HarnessParts 'Harness.Prelude.ps1')
