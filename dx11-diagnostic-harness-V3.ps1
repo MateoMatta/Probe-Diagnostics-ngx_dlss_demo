@@ -77,6 +77,11 @@ param(
     [switch]$AddonUpscaleOnly,
     [switch]$HudOnly,
     [switch]$Frame1MvOnly,
+    # E1.8a: -AddonNgxObserveOnly runs one DLSS case ('ngx-observe') with OPTISCALER_ADDON_NGX_OBSERVE=1; the add-on must log one
+    # addon_ngx_evaluate (same four resource pointers) for every sampled ngx_param_readback of the demo. -AddonNgxObserveOff = control:
+    # the variable is left unset, so the add-on logs 0 events and the case must FAIL.
+    [switch]$AddonNgxObserveOnly,
+    [switch]$AddonNgxObserveOff,
     # E1.7a: RenderDoc capture of the original G-buffer frame WITHOUT ReShade (see the -RenderDocCaptureOnly block). -RenderDocFrame
     # is the frame to capture (default 120; a frame that is never reached makes the run FAIL). NGX/DLSS does not start under
     # RenderDoc (E1.7a evidence: aa_fallback at frame 1), so the default is -RenderDocAaMode temporal at -RenderDocWidth x

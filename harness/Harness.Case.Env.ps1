@@ -49,6 +49,9 @@
         $envIdentityValue = $null
         if ($GBufferIdentityOff) { $envIdentityValue = '0' }
         [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_GBUFFER_IDENTITY', $envIdentityValue, 'Process')
+        $ngxObserve = $null
+        if ($AddonNgxObserveOnly -and -not $AddonNgxObserveOff) { $ngxObserve = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_NGX_OBSERVE', $ngxObserve, 'Process')
         $detailStart = $null
         if ($case.Name -in @('frame-correlation', 'gbuffer-content')) { $detailStart = '115' }
         if ($ResizeBackBufferOnly) { $detailStart = if ($ResizeBackBufferStep -eq 1) { '118' } else { '238' } }

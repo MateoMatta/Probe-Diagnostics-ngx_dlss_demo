@@ -67,6 +67,46 @@
             }
             Write-Output "NGX_PARAM_READBACK case=$($case.Name) frames=$($readbackLines.Count) mismatches=0 missing_key_control=not_found"
 
+            # E1.8a: add-on NGX observer. Hook evidence + per-evaluate pointer equality against the demo (the ngx_param_readback line
+            # carries color/output/depth/motion and is checked against the real resources above). Pairing: addon `frame` = ordinal of the
+            # evaluate seen by the hook = demo frame (DLSS runs from frame 1 in this case); equal counts over the demo's sampled frames.
+            $observeLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_ngx_evaluate\b' }) }
+            if ($case.Name -eq 'ngx-observe') {
+                if ($observeLines.Count -eq 0) { throw "$($case.Name): add-on logged 0 addon_ngx_evaluate events (OPTISCALER_ADDON_NGX_OBSERVE unset or hook not installed)" }
+                $hookLines = @($addon | Where-Object { $_ -match '\bevent=addon_ngx_hook status=installed module=\S*nvngx\.dll symbol=NVSDK_NGX_D3D11_EvaluateFeature\b' })
+                if ($hookLines.Count -ne 1) { throw "$($case.Name): expected exactly one addon_ngx_hook status=installed line, saw $($hookLines.Count)" }
+                $addonEvals = @{}
+                $expectedOrdinal = 1
+                foreach ($line in $observeLines) {
+                    if ($line -notmatch '\bevent=addon_ngx_evaluate frame=(\d+) present=\d+ color=0x([0-9A-Fa-f]+) output=0x([0-9A-Fa-f]+) depth=0x([0-9A-Fa-f]+) mv=0x([0-9A-Fa-f]+) status=ok$') {
+                        throw "$($case.Name): malformed or non-ok addon_ngx_evaluate: $line"
+                    }
+                    if ([int]$Matches[1] -ne $expectedOrdinal) { throw "$($case.Name): addon_ngx_evaluate ordinals not contiguous (expected $expectedOrdinal, saw $($Matches[1]))" }
+                    ++$expectedOrdinal
+                    $addonEvals[$Matches[1]] = @(2..5 | ForEach-Object { [Convert]::ToUInt64($Matches[$_], 16) })
+                }
+                if ($observeLines.Count -lt $readbackLines.Count) { throw "$($case.Name): add-on saw $($observeLines.Count) evaluates, fewer than the demo's $($readbackLines.Count) sampled evaluates" }
+                $paired = 0
+                foreach ($line in $readbackLines) {
+                    if ($line -notmatch '\bframe=(\d+) event=ngx_param_readback .*\bcolor=([0-9A-Fa-f]+) output=([0-9A-Fa-f]+) depth=([0-9A-Fa-f]+) motion=([0-9A-Fa-f]+) resource_type=') {
+                        throw "$($case.Name): ngx_param_readback without the four resource pointers: $line"
+                    }
+                    $frameKey = $Matches[1]
+                    if (-not $addonEvals.ContainsKey($frameKey)) { throw "$($case.Name): demo evaluate on frame $frameKey has no addon_ngx_evaluate" }
+                    $demoPointers = @(2..5 | ForEach-Object { [Convert]::ToUInt64($Matches[$_], 16) })
+                    $names = @('color', 'output', 'depth', 'mv')
+                    for ($i = 0; $i -lt 4; ++$i) {
+                        if ($demoPointers[$i] -ne $addonEvals[$frameKey][$i]) {
+                            throw "$($case.Name): frame $frameKey $($names[$i]) pointer differs: demo 0x$($demoPointers[$i].ToString('X')) addon 0x$($addonEvals[$frameKey][$i].ToString('X'))"
+                        }
+                    }
+                    ++$paired
+                }
+                if ($paired -ne $contracts.Count) { throw "$($case.Name): paired $paired addon evaluates for $($contracts.Count) demo eval contracts" }
+                Write-Output "ADDON_NGX_OBSERVE case=$($case.Name) demo_sampled=$($contracts.Count) addon_total=$($observeLines.Count) paired=$paired pointers_equal=4/4 hook=$($hookLines[0] -replace '^.*module=(\S+) symbol=(\S+) .*$','$1!$2')"
+            }
+            elseif ($observeLines.Count -ne 0) { throw "$($case.Name): add-on logged $($observeLines.Count) addon_ngx_evaluate events with OPTISCALER_ADDON_NGX_OBSERVE unset" }
+
             $mvLines = @($trace | Where-Object { $_ -match '\bevent=mv_sanity (?!stage=)' })   # E1.3: stage=pre_clear/post_render_mv lines are checked by Assert-Frame1Mv
             $mvFrames = @{}; $mvMax = 0.0
             foreach ($line in $mvLines) {

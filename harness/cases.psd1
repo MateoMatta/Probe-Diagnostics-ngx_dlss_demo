@@ -54,6 +54,8 @@
     @{ Switch = @('AddonUpscaleOnly'); Cases = @(@{ Name = 'addon-upscale-stage2'; Args = '-aamode dlss -diagnostic-camera'; Readback = $false }) },
     # Stage 1 (c): synthetic HUD + HUD-less color copy + HUD opacity mask (-diagnostic-hud), verified by demo readback.
     @{ Switch = @('HudOnly'); Cases = @(@{ Name = 'hud-resources'; Args = '-aamode dlss -diagnostic-camera -diagnostic-hud'; Readback = $false }) },
+    # E1.8a: add-on NGX observer (env OPTISCALER_ADDON_NGX_OBSERVE=1); not part of the default suite.
+    @{ Switch = @('AddonNgxObserveOnly'); Cases = @(@{ Name = 'ngx-observe'; Args = '-aamode dlss -diagnostic-camera'; Readback = $false }) },
     @{ Switch = @('Frame1MvOnly'); Filter = 'frame1-mv' }
     )
 }
