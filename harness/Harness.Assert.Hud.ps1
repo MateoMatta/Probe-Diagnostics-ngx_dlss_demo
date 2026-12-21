@@ -110,7 +110,7 @@ function Assert-AddonHudObserve($trace, $addon, $caseName) {
 # Checks: exactly one core_init line (no error variants) with config=1 state=1 hooks_installed=0 logger=1 and a non-trivial measurement
 # (probes >= 10, iat_entries >= 10), exactly one core_shutdown with hooks_installed=0 logger_closed=1 after it, and the core log file
 # (OptiScaler-Core_<pid>.log) present in the results folder, non-empty, with no error-level line.
-function Assert-AddonCoreInit($addon, $caseDirectory, $caseName) {
+function Assert-AddonCoreInit($addon, $caseDirectory, $caseName, $AllowedCoreErrorPattern = $null) {
     if ($null -eq $addon) { throw "${caseName}: no add-on log" }
     $initLines = @($addon | Where-Object { $_ -match '\bevent=core_init\b' })
     if ($initLines.Count -ne 1) { throw "${caseName}: expected exactly one core_init line, saw $($initLines.Count) (OPTISCALER_ADDON_CORE_INIT unset or init failed): $($initLines -join ' | ')" }
@@ -131,6 +131,48 @@ function Assert-AddonCoreInit($addon, $caseDirectory, $caseName) {
     $coreText = @(Get-Content -LiteralPath $coreLogs[0].FullName)
     if (-not @($coreText | Where-Object { $_ -match 'OptiScaler core initialised inside the ReShade add-on' }).Count) { throw "${caseName}: core log has no initialisation line" }
     $coreErrors = @($coreText | Where-Object { $_ -match '^\[[0-9:.]+\] \[E\] ' })
+    # E1.11a: the 0x0 negative control makes the core log its own error lines; only those (allowed pattern) are tolerated.
+    if ($AllowedCoreErrorPattern) { $coreErrors = @($coreErrors | Where-Object { $_ -notmatch $AllowedCoreErrorPattern }) }
     if ($coreErrors.Count) { throw "${caseName}: core log has $($coreErrors.Count) error-level line(s); first: $($coreErrors[0])" }
     Write-Output "ADDON_CORE_INIT case=$caseName config=1 state=1 hooks_installed=0 probes=$probes iat_entries=$iatEntries ini=$ini core_log=$coreLogName core_log_bytes=$($coreLogs[0].Length) shutdown_hooks=0 status=pass"
+}
+
+# E1.11a (criterion K2, partial: create and release only, no evaluation). From the ReShade present callback the add-on runs 100 create/release
+# cycles of a native FSR 2.2 DX11 feature through its own NVSDK_NGX_D3D11_* entry points (route D5) and one negative control (output 0x0).
+# Checks: exactly one route line (init_result=1, hooks_before=0), exactly one negative-control line (result=error control=zero_output, no crash),
+# exactly one result=ok line (backend=fsr22 cycles=100 hooks_installed=0 render=320x180 display=640x360) with handles_after == handles_before,
+# no other addon_upscale_create / addon_upscale_cycle line (a failed cycle or an unexpected error would show up as one), order route < control < ok.
+function Assert-AddonUpscaleCreate($addon, $caseName) {
+    if ($null -eq $addon) { throw "${caseName}: no add-on log" }
+    $all = @($addon)
+    $route = @($all | Where-Object { $_ -match '\bevent=addon_upscale_route\b' })
+    if ($route.Count -ne 1 -or $route[0] -notmatch '\bevent=addon_upscale_route route=ngx_in_process init=NVNGXDx11InputInit init_result=1 dlss_enabled=0 upscaler=fsr22 overlay_menu=1 hooks_before=0 render=320x180 display=640x360 size_source=c1_constant$') {
+        throw "${caseName}: expected exactly one valid addon_upscale_route line (init_result=1 hooks_before=0 fsr22 overlay_menu=1), saw $($route.Count): $($route -join ' | ')"
+    }
+    $creates = @($all | Where-Object { $_ -match '\bevent=addon_upscale_create\b' })
+    $cycles = @($all | Where-Object { $_ -match '\bevent=addon_upscale_cycle\b' })
+    if ($cycles.Count -ne 0) { throw "${caseName}: $($cycles.Count) addon_upscale_cycle error line(s); first: $($cycles[0])" }
+    $control = @($creates | Where-Object { $_ -match '\bcontrol=zero_output\b' })
+    if ($control.Count -ne 1 -or $control[0] -notmatch '\bevent=addon_upscale_create result=error control=zero_output backend=fsr22 out=0x0 reason=(zero_output_size|feature_not_inited|size_mismatch|create_feature_failed) create_result=-?\d+ core_feature_inited=[01]$') {
+        throw "${caseName}: expected exactly one negative-control line (result=error control=zero_output out=0x0), saw $($control.Count): $($control -join ' | ')"
+    }
+    $main = @($creates | Where-Object { $_ -notmatch '\bcontrol=zero_output\b' })
+    if ($main.Count -ne 1) { throw "${caseName}: expected exactly one main addon_upscale_create line, saw $($main.Count): $($main -join ' | ')" }
+    if ($main[0] -notmatch '\bevent=addon_upscale_create result=ok backend=fsr22 cycles=100 handles_before=(\d+) handles_after=(\d+) hooks_installed=0 route=ngx_in_process render=320x180 display=640x360 warmup_cycles=10 handles_init=(\d+) handles_cycle1=(\d+) hooks_before=0 private_kb_before=(\d+) private_kb_after=(\d+) elapsed_ms=(\d+)$') {
+        throw "${caseName}: main line is not result=ok backend=fsr22 cycles=100 hooks_installed=0 render=320x180 display=640x360 warmup_cycles=10: $($main[0])"
+    }
+    $before = [int]$Matches[1]; $after = [int]$Matches[2]; $init = [int]$Matches[3]; $cycle1 = [int]$Matches[4]; $privBefore = [long]$Matches[5]; $privAfter = [long]$Matches[6]; $elapsed = [long]$Matches[7]
+    if ($before -le 0 -or $after -le 0) { throw "${caseName}: handle counts are trivial (before=$before after=$after)" }
+    # handles_before is the steady-state count after the one-time warm-up (cycles 1..10, measured); the warm-up growth itself is reported, not hidden.
+    if ($after -ne $before) { throw "${caseName}: handles_after=$after differs from handles_before=$before over the create/release cycles 10..100 (handles_init=$init handles_cycle1=$cycle1)" }
+    # The series (cycles 1,2,5,10,20..100) must be flat after the warm-up (a host thread may hold a transient handle: tolerance 4 on single samples, not on the endpoints).
+    $series = @($all | Where-Object { $_ -match '\bevent=addon_upscale_handles cycle=(\d+) handles=(\d+)$' } | ForEach-Object { [void]($_ -match 'cycle=(\d+) handles=(\d+)$'); [pscustomobject]@{ Cycle = [int]$Matches[1]; Handles = [int]$Matches[2] } })
+    if ($series.Count -lt 12) { throw "${caseName}: expected the handle series (cycles 1,2,5,10..100), saw $($series.Count) samples" }
+    foreach ($sample in @($series | Where-Object { $_.Cycle -ge 10 })) {
+        if ([math]::Abs($sample.Handles - $before) -gt 4) { throw "${caseName}: handle count at cycle $($sample.Cycle) is $($sample.Handles), steady-state baseline is $before (tolerance 4 per sample)" }
+    }
+    $addonArray = @($addon)
+    $routeIndex = [array]::IndexOf($addonArray, $route[0]); $controlIndex = [array]::IndexOf($addonArray, $control[0]); $mainIndex = [array]::IndexOf($addonArray, $main[0])
+    if ($routeIndex -lt 0 -or $controlIndex -le $routeIndex -or $mainIndex -le $controlIndex) { throw "${caseName}: addon_upscale lines are not ordered route < control < ok" }
+    Write-Output "ADDON_UPSCALE_CREATE case=$caseName backend=fsr22 cycles=100 handles_before=$before handles_after=$after handles_init=$init handles_cycle1=$cycle1 warmup_cycles=10 hooks_installed=0 control_zero_output=error private_kb_before=$privBefore private_kb_after=$privAfter elapsed_ms=$elapsed status=pass"
 }

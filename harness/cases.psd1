@@ -60,6 +60,8 @@
     @{ Switch = @('AddonHudObserveOnly'); Cases = @(@{ Name = 'hud-observe'; Args = '-aamode dlss -diagnostic-camera -diagnostic-hud'; Readback = $false }) },
     # E1.10: minimal core init in the add-on (env OPTISCALER_ADDON_CORE_INIT=1: Config + State + core logger, no hooks); not part of the default suite.
     @{ Switch = @('AddonCoreInitOnly'); Cases = @(@{ Name = 'core-init'; Args = '-aamode temporal'; Readback = $false }) },
+    # E1.11a: create/release a native FSR 2.2 DX11 feature 100 times in the add-on (env OPTISCALER_ADDON_UPSCALE_CREATE=1 + core init); no evaluation; not part of the default suite.
+    @{ Switch = @('AddonUpscaleCreateOnly'); Cases = @(@{ Name = 'upscale-create'; Args = '-aamode temporal'; Readback = $false }) },
     @{ Switch = @('Frame1MvOnly'); Filter = 'frame1-mv' }
     )
 }

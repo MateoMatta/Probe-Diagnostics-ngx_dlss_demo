@@ -64,7 +64,12 @@
         # E1.10: minimal core init (Config + State + core logger) in the add-on; -AddonCoreInitOff = negative control (variable unset).
         $coreInit = $null
         if ($AddonCoreInitOnly -and -not $AddonCoreInitOff) { $coreInit = '1' }
+        if ($AddonUpscaleCreateOnly) { $coreInit = '1' }   # E1.11a needs the core init (core_init / core_shutdown are asserted too)
         [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_CORE_INIT', $coreInit, 'Process')
+        # E1.11a: create/release a native FSR 2.2 DX11 feature in the add-on; -AddonUpscaleCreateOff = negative control (variable unset).
+        $upscaleCreate = $null
+        if ($AddonUpscaleCreateOnly -and -not $AddonUpscaleCreateOff) { $upscaleCreate = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_UPSCALE_CREATE', $upscaleCreate, 'Process')
         $detailStart = $null
         if ($case.Name -in @('frame-correlation', 'gbuffer-content')) { $detailStart = '115' }
         if ($ResizeBackBufferOnly) { $detailStart = if ($ResizeBackBufferStep -eq 1) { '118' } else { '238' } }

@@ -54,7 +54,12 @@
         # E1.10: minimal core init. core-init requires it; every other case must show no core_init / core_shutdown event (env var unset).
         $addonCoreLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=core_(init|shutdown)\b' }) }
         if ($case.Name -eq 'core-init') { Assert-AddonCoreInit $addon $caseDirectory $case.Name }
+        elseif ($case.Name -eq 'upscale-create') { Assert-AddonCoreInit $addon $caseDirectory $case.Name }
         elseif ($addonCoreLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonCoreLines.Count) core_init/core_shutdown events with OPTISCALER_ADDON_CORE_INIT unset" }
+        # E1.11a: native FSR 2.2 DX11 create/release in the add-on. upscale-create requires it; every other case must show no addon_upscale_* event.
+        $addonUpscaleLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_upscale_' }) }
+        if ($case.Name -eq 'upscale-create') { Assert-AddonUpscaleCreate $addon $case.Name }
+        elseif ($addonUpscaleLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonUpscaleLines.Count) addon_upscale_* events with OPTISCALER_ADDON_UPSCALE_CREATE unset" }
         # V2 (Stage 1 c, GITC-inspired): NGX parameter readback, MV sanity and jitter-delta tracking, all on the sampled frames
         # that carry an eval contract. Negative controls live in the trace: missing_key_control must be not_found and the
         # MV selftest must detect its synthetic NaN/Inf/huge values exactly.

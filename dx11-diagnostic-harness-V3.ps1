@@ -94,6 +94,14 @@ param(
     # -AddonCoreInitOff = negative control: the variable is left unset, so the add-on logs no core_init and the case must FAIL.
     [switch]$AddonCoreInitOnly,
     [switch]$AddonCoreInitOff,
+    # E1.11a: -AddonUpscaleCreateOnly runs one case ('upscale-create', -aamode temporal) with OPTISCALER_ADDON_CORE_INIT=1 and
+    # OPTISCALER_ADDON_UPSCALE_CREATE=1: from the ReShade present callback the add-on creates and releases a native FSR 2.2 DX11 feature 100 times
+    # through its own NVSDK_NGX_D3D11_* entry points (no evaluation) and must log event=addon_upscale_create result=ok backend=fsr22 cycles=100
+    # with handles_after == handles_before and hooks_installed=0, plus the negative control (output 0x0) as result=error control=zero_output.
+    # Needs a long -SecondsPerCase (each release sleeps 500 ms in the core: ~60-100 s). -AddonUpscaleCreateOff = negative control: the
+    # upscale variable is left unset (core init stays on), so the add-on logs no addon_upscale_* line and the case must FAIL.
+    [switch]$AddonUpscaleCreateOnly,
+    [switch]$AddonUpscaleCreateOff,
     # E1.7a: RenderDoc capture of the original G-buffer frame WITHOUT ReShade (see the -RenderDocCaptureOnly block). -RenderDocFrame
     # is the frame to capture (default 120; a frame that is never reached makes the run FAIL). NGX/DLSS does not start under
     # RenderDoc (E1.7a evidence: aa_fallback at frame 1), so the default is -RenderDocAaMode temporal at -RenderDocWidth x
