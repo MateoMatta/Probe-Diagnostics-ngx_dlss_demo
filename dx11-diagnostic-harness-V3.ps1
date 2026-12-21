@@ -82,6 +82,12 @@ param(
     # the variable is left unset, so the add-on logs 0 events and the case must FAIL.
     [switch]$AddonNgxObserveOnly,
     [switch]$AddonNgxObserveOff,
+    # E1.9: -AddonHudObserveOnly runs one DLSS case ('hud-observe', -diagnostic-hud) with OPTISCALER_ADDON_HUD_OBSERVE=1: the demo tags the
+    # HUD-less copy and the opacity mask with SetPrivateData (fixed GUID) and the add-on must find both (same pointers as the demo's
+    # hud_resources) and repeat the change-in-HUD check (>= 99 %). -AddonHudNoTag = negative control: OPTISCALER_DEMO_HUD_NO_TAG=1 makes
+    # the demo skip the tag, so the add-on logs status=missing and the case must FAIL.
+    [switch]$AddonHudObserveOnly,
+    [switch]$AddonHudNoTag,
     # E1.7a: RenderDoc capture of the original G-buffer frame WITHOUT ReShade (see the -RenderDocCaptureOnly block). -RenderDocFrame
     # is the frame to capture (default 120; a frame that is never reached makes the run FAIL). NGX/DLSS does not start under
     # RenderDoc (E1.7a evidence: aa_fallback at frame 1), so the default is -RenderDocAaMode temporal at -RenderDocWidth x

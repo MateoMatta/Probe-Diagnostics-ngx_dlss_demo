@@ -56,6 +56,8 @@
     @{ Switch = @('HudOnly'); Cases = @(@{ Name = 'hud-resources'; Args = '-aamode dlss -diagnostic-camera -diagnostic-hud'; Readback = $false }) },
     # E1.8a: add-on NGX observer (env OPTISCALER_ADDON_NGX_OBSERVE=1); not part of the default suite.
     @{ Switch = @('AddonNgxObserveOnly'); Cases = @(@{ Name = 'ngx-observe'; Args = '-aamode dlss -diagnostic-camera'; Readback = $false }) },
+    # E1.9: add-on HUD-less + mask locator (env OPTISCALER_ADDON_HUD_OBSERVE=1, demo tag via SetPrivateData); not part of the default suite.
+    @{ Switch = @('AddonHudObserveOnly'); Cases = @(@{ Name = 'hud-observe'; Args = '-aamode dlss -diagnostic-camera -diagnostic-hud'; Readback = $false }) },
     @{ Switch = @('Frame1MvOnly'); Filter = 'frame1-mv' }
     )
 }

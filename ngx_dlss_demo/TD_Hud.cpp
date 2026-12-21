@@ -14,6 +14,33 @@ namespace
     constexpr uint8_t kHudOpaqueColor[4] = { 200, 40, 40, 255 };
     constexpr uint8_t kHudTranslucentColor[4] = { 40, 120, 220, 128 };
 
+    // E1.9 (decision D6): the HUD-less copy and the opacity mask are tagged with ID3D11Resource::SetPrivateData so the add-on can
+    // find them among the resources it tracks. Fixed project GUID (the add-on declares the identical value in AddonHudResources.h):
+    //   {6F0D4C1A-7B2E-4A53-9C8D-1E5F2A3B4C6D}; payload = HudTagPayload (8 bytes: version=1, role 1 = hudless, 2 = mask).
+    // OPTISCALER_DEMO_HUD_NO_TAG=1 skips the tag (negative control of the V3 case hud-observe); nothing else changes.
+    const GUID kHudTagGuid = { 0x6F0D4C1A, 0x7B2E, 0x4A53, { 0x9C, 0x8D, 0x1E, 0x5F, 0x2A, 0x3B, 0x4C, 0x6D } };
+    struct HudTagPayload
+    {
+        uint32_t version;
+        uint32_t role;
+    };
+    constexpr uint32_t kHudRoleHudless = 1, kHudRoleMask = 2;
+
+    bool hud_tag_disabled()
+    {
+        wchar_t value[8] {};
+        const DWORD size = GetEnvironmentVariableW(L"OPTISCALER_DEMO_HUD_NO_TAG", value, 8);
+        return size == 1 && value[0] == L'1';
+    }
+
+    HRESULT tag_hud_resource(ID3D11Resource* resource, uint32_t role)
+    {
+        if (!resource)
+            return E_POINTER;
+        const HudTagPayload payload { 1, role };
+        return resource->SetPrivateData(kHudTagGuid, sizeof(payload), &payload);
+    }
+
     struct HudState
     {
         nvrhi::TextureHandle hudless, mask, opaqueColor, translucentColor, maskHalf;
@@ -264,6 +291,16 @@ void draw_diagnostic_hud(nvrhi::IDevice* device, nvrhi::ICommandList* commandLis
         hud.maskFramebuffer = device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(hud.mask));
         hud.width = backDesc.width;
         hud.height = backDesc.height;
+        const bool skipTag = hud_tag_disabled();
+        HRESULT tagHudless = E_FAIL, tagMask = E_FAIL;
+        if (!skipTag)
+        {
+            tagHudless = tag_hud_resource(native(hud.hudless), kHudRoleHudless);
+            tagMask = tag_hud_resource(native(hud.mask), kHudRoleMask);
+        }
+        log.write("event=hud_tag hudless=%p mask=%p guid=6F0D4C1A-7B2E-4A53-9C8D-1E5F2A3B4C6D size=%ux%u status=%s",
+                  static_cast<void*>(native(hud.hudless)), static_cast<void*>(native(hud.mask)), hud.width, hud.height,
+                  skipTag ? "skipped" : (SUCCEEDED(tagHudless) && SUCCEEDED(tagMask) ? "tagged" : "error"));
     }
     // 1. HUD-less copy: the backbuffer exactly as the final scene blit left it.
     commandList->copyTexture(hud.hudless, nvrhi::TextureSlice(), backBuffer, nvrhi::TextureSlice());

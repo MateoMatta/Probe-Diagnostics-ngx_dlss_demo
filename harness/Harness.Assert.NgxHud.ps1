@@ -46,7 +46,11 @@
             if ($contracts.Count -ne $evalInputs.Count) { throw "$($case.Name): $($contracts.Count) eval contracts for $($evalInputs.Count) evaluates" }
             Write-Output "DLSS_EVAL_CONTRACT case=$($case.Name) frames=$($evalInputs.Count) cross_checked=1 aspect_negative_control=$aspectControl pre_exposure=$(@($preExposures.Keys) -join ',') masks=$(@($masks.Keys) -join ';') fov_y_x_deg=$(@($fovs.Keys) -join ',') planes_ndc0_ndc1=$(@($planes.Keys) -join ',')"
         }
-        if ($case.Name -eq 'hud-resources') { Assert-HudResources $trace $case.Name }
+        if ($case.Name -eq 'hud-resources' -or $case.Name -eq 'hud-observe') { Assert-HudResources $trace $case.Name }
+        # E1.9: add-on HUD locator. hud-observe requires it; every other case must show no addon_hud_* event (env var unset).
+        $addonHudLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_hud_' }) }
+        if ($case.Name -eq 'hud-observe') { Assert-AddonHudObserve $trace $addon $case.Name }
+        elseif ($addonHudLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonHudLines.Count) addon_hud_* events with OPTISCALER_ADDON_HUD_OBSERVE unset" }
         # V2 (Stage 1 c, GITC-inspired): NGX parameter readback, MV sanity and jitter-delta tracking, all on the sampled frames
         # that carry an eval contract. Negative controls live in the trace: missing_key_control must be not_found and the
         # MV selftest must detect its synthetic NaN/Inf/huge values exactly.

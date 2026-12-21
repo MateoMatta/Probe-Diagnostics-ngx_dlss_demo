@@ -45,3 +45,62 @@ function Assert-HudResources($trace, $caseName) {
     Write-Output "HUD_RESOURCES case=$caseName samples=$($samples.Count) hud_pixels=$($last.hud_pixels) opaque=$($last.opaque_pixels) translucent=$($last.translucent_pixels) outside_mismatch=0 negative_control=changed_in_hud:$($last.changed_in_hud) status=pass"
 }
 
+# E1.9 (criterion C4, audit item A13). The add-on locates the HUD-less copy and the opacity mask by the SetPrivateData tag the demo
+# puts on them, and repeats the change-in-HUD check from its own staging copies on the same sampled frames (30/60/90/120).
+# A13 decision: the C++ PASS condition of the demo (TD_Hud.cpp, changed_in_hud > 0) stays a plain "the HUD changed something"; the
+# real threshold lives HERE (V3): changed_in_hud >= 99 % of hud_pixels, for the demo's own line (Assert-HudResources, same rule) and for
+# the add-on's addon_hud_check line below.
+# Checks: one addon_hud_observe (enabled) and one summary (errors=0); every demo hud_resources sample has an addon_hud_resources with
+# status=ok and the SAME hudless/mask pointers; an addon_hud_check with the same hud/opaque/translucent pixel counts, mask_invalid=0,
+# changed_in_hud >= 99 % of hud_pixels and within 1 % of hud_pixels of the demo's changed_in_hud. Negative control (demo tag skipped):
+# status=missing -> FAIL.
+$script:AddonHudMinChangedPercent = 99
+function Assert-AddonHudObserve($trace, $addon, $caseName) {
+    if ($null -eq $addon) { throw "${caseName}: no add-on log" }
+    $demoSamples = @($trace | Where-Object { $_ -match '\bevent=hud_resources frame=\d+ ' })
+    if ($demoSamples.Count -lt 3) { throw "${caseName}: expected >=3 demo hud_resources samples, got $($demoSamples.Count)" }
+    $tagLines = @($trace | Where-Object { $_ -match '\bevent=hud_tag ' })
+    $tagStatus = if ($tagLines.Count -eq 1 -and $tagLines[0] -match '\bstatus=(\w+)$') { $Matches[1] } else { "lines=$($tagLines.Count)" }
+    $observe = @($addon | Where-Object { $_ -match '\bevent=addon_hud_observe mode=enabled env=OPTISCALER_ADDON_HUD_OBSERVE ' })
+    if ($observe.Count -ne 1) { throw "${caseName}: expected exactly one addon_hud_observe mode=enabled line, saw $($observe.Count) (OPTISCALER_ADDON_HUD_OBSERVE unset?)" }
+    $resLines = @($addon | Where-Object { $_ -match '\bevent=addon_hud_resources\b' })
+    if ($resLines.Count -eq 0) { throw "${caseName}: add-on logged 0 addon_hud_resources events" }
+    $addonRes = @{}
+    foreach ($line in $resLines) {
+        if ($line -notmatch '\bevent=addon_hud_resources frame=(\d+) hudless=0x([0-9A-Fa-f]+) mask=0x([0-9A-Fa-f]+) status=(ok|missing)$') { throw "${caseName}: malformed addon_hud_resources: $line" }
+        if ($Matches[4] -ne 'ok') { throw "${caseName}: addon_hud_resources status=$($Matches[4]) on frame $($Matches[1]) (hudless=0x$($Matches[2]) mask=0x$($Matches[3])); demo hud_tag status=${tagStatus}: the add-on did not find the tagged HUD-less/mask textures" }
+        if ($addonRes.ContainsKey($Matches[1])) { throw "${caseName}: duplicate addon_hud_resources on frame $($Matches[1])" }
+        $addonRes[$Matches[1]] = @([Convert]::ToUInt64($Matches[2], 16), [Convert]::ToUInt64($Matches[3], 16))
+    }
+    $addonCheck = @{}
+    foreach ($line in @($addon | Where-Object { $_ -match '\bevent=addon_hud_check\b' })) {
+        if ($line -notmatch '\bevent=addon_hud_check frame=(\d+) size=\d+x\d+ hud_pixels=(\d+) opaque_pixels=(\d+) translucent_pixels=(\d+) mask_invalid=(\d+) changed_in_hud=(\d+) changed_pct=([0-9.]+) status=ok$') { throw "${caseName}: addon_hud_check failed or malformed: $line" }
+        if ($addonCheck.ContainsKey($Matches[1])) { throw "${caseName}: duplicate addon_hud_check on frame $($Matches[1])" }
+        $addonCheck[$Matches[1]] = @($Matches[0..7])
+    }
+    $sum = @($addon | Where-Object { $_ -match '\bevent=addon_hud_observe_summary samples=(\d+) ok=(\d+) missing=0 errors=0$' })
+    if ($sum.Count -ne 1) { throw "${caseName}: expected exactly one addon_hud_observe_summary with missing=0 errors=0, saw $($sum.Count)" }
+    $paired = 0; $minPercent = 100.0; $maxDelta = 0.0; $hudPixelsSeen = 0
+    foreach ($line in $demoSamples) {
+        if ($line -notmatch '\bevent=hud_resources frame=(\d+) hudless=([0-9A-Fa-f]+) .*\bmask=([0-9A-Fa-f]+) .*\bhud_pixels=(\d+) opaque_pixels=(\d+) translucent_pixels=(\d+) .*\bchanged_in_hud=(\d+) status=') { throw "${caseName}: malformed demo hud_resources: $line" }
+        $frame = $Matches[1]; $demoPtr = @([Convert]::ToUInt64($Matches[2], 16), [Convert]::ToUInt64($Matches[3], 16))
+        $demoHud = [long]$Matches[4]; $demoOpaque = [long]$Matches[5]; $demoTranslucent = [long]$Matches[6]; $demoChanged = [long]$Matches[7]
+        if (-not $addonRes.ContainsKey($frame)) { throw "${caseName}: demo hud_resources on frame $frame has no addon_hud_resources" }
+        if ($addonRes[$frame][0] -ne $demoPtr[0]) { throw "${caseName}: frame ${frame}: hudless pointer differs: demo 0x$($demoPtr[0].ToString('X')) addon 0x$($addonRes[$frame][0].ToString('X'))" }
+        if ($addonRes[$frame][1] -ne $demoPtr[1]) { throw "${caseName}: frame ${frame}: mask pointer differs: demo 0x$($demoPtr[1].ToString('X')) addon 0x$($addonRes[$frame][1].ToString('X'))" }
+        if (-not $addonCheck.ContainsKey($frame)) { throw "${caseName}: frame ${frame}: addon_hud_resources ok but no addon_hud_check" }
+        $c = $addonCheck[$frame]
+        $addonHud = [long]$c[2]; $addonChanged = [long]$c[6]
+        if ($addonHud -ne $demoHud -or [long]$c[3] -ne $demoOpaque -or [long]$c[4] -ne $demoTranslucent) { throw "${caseName}: frame ${frame}: add-on mask pixels hud=$addonHud opaque=$($c[3]) translucent=$($c[4]) != demo hud=$demoHud opaque=$demoOpaque translucent=$demoTranslucent" }
+        if ([long]$c[5] -ne 0) { throw "${caseName}: frame ${frame}: add-on mask_invalid=$($c[5])" }
+        if ($addonChanged * 100 -lt $addonHud * $script:AddonHudMinChangedPercent) { throw "${caseName}: frame ${frame}: addon changed_in_hud=$addonChanged is below $($script:AddonHudMinChangedPercent) % of hud_pixels=$addonHud" }
+        $delta = [math]::Abs($addonChanged - $demoChanged)
+        if ($delta * 100 -gt $addonHud) { throw "${caseName}: frame ${frame}: addon changed_in_hud=$addonChanged inconsistent with demo changed_in_hud=$demoChanged (difference above 1 % of hud_pixels=$addonHud)" }
+        $minPercent = [math]::Min($minPercent, 100.0 * $addonChanged / $addonHud)
+        $maxDelta = [math]::Max($maxDelta, $delta)
+        $hudPixelsSeen = $addonHud
+        ++$paired
+    }
+    if ($resLines.Count -ne $demoSamples.Count -or $addonCheck.Count -ne $demoSamples.Count) { throw "${caseName}: add-on $($resLines.Count) addon_hud_resources / $($addonCheck.Count) addon_hud_check for $($demoSamples.Count) demo samples" }
+    Write-Output ("ADDON_HUD_OBSERVE case=$caseName demo_samples=$($demoSamples.Count) paired=$paired pointers_equal=2/2 hud_pixels=$hudPixelsSeen addon_changed_min_pct=" + $minPercent.ToString('0.####', [cultureinfo]::InvariantCulture) + " max_changed_delta_vs_demo=$maxDelta threshold_pct=$($script:AddonHudMinChangedPercent) demo_tag=$tagStatus status=pass")
+}
