@@ -58,6 +58,8 @@
     @{ Switch = @('AddonNgxObserveOnly'); Cases = @(@{ Name = 'ngx-observe'; Args = '-aamode dlss -diagnostic-camera'; Readback = $false }) },
     # E1.9: add-on HUD-less + mask locator (env OPTISCALER_ADDON_HUD_OBSERVE=1, demo tag via SetPrivateData); not part of the default suite.
     @{ Switch = @('AddonHudObserveOnly'); Cases = @(@{ Name = 'hud-observe'; Args = '-aamode dlss -diagnostic-camera -diagnostic-hud'; Readback = $false }) },
+    # E1.10: minimal core init in the add-on (env OPTISCALER_ADDON_CORE_INIT=1: Config + State + core logger, no hooks); not part of the default suite.
+    @{ Switch = @('AddonCoreInitOnly'); Cases = @(@{ Name = 'core-init'; Args = '-aamode temporal'; Readback = $false }) },
     @{ Switch = @('Frame1MvOnly'); Filter = 'frame1-mv' }
     )
 }

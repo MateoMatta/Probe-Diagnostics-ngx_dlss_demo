@@ -61,6 +61,10 @@
         $hudNoTag = $null
         if ($AddonHudObserveOnly -and $AddonHudNoTag) { $hudNoTag = '1' }
         [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_HUD_NO_TAG', $hudNoTag, 'Process')
+        # E1.10: minimal core init (Config + State + core logger) in the add-on; -AddonCoreInitOff = negative control (variable unset).
+        $coreInit = $null
+        if ($AddonCoreInitOnly -and -not $AddonCoreInitOff) { $coreInit = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_CORE_INIT', $coreInit, 'Process')
         $detailStart = $null
         if ($case.Name -in @('frame-correlation', 'gbuffer-content')) { $detailStart = '115' }
         if ($ResizeBackBufferOnly) { $detailStart = if ($ResizeBackBufferStep -eq 1) { '118' } else { '238' } }

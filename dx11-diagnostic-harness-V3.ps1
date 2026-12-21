@@ -88,6 +88,12 @@ param(
     # the demo skip the tag, so the add-on logs status=missing and the case must FAIL.
     [switch]$AddonHudObserveOnly,
     [switch]$AddonHudNoTag,
+    # E1.10: -AddonCoreInitOnly runs one case ('core-init', -aamode temporal) with OPTISCALER_ADDON_CORE_INIT=1: the add-on initialises only Config,
+    # State and the core logger (no hooks, no forwards) and must log exactly one event=core_init config=1 state=1 hooks_installed=0 (measured by
+    # comparing API prologues and the module IAT before/after) plus one core_shutdown, and leave OptiScaler-Core_<pid>.log in the results.
+    # -AddonCoreInitOff = negative control: the variable is left unset, so the add-on logs no core_init and the case must FAIL.
+    [switch]$AddonCoreInitOnly,
+    [switch]$AddonCoreInitOff,
     # E1.7a: RenderDoc capture of the original G-buffer frame WITHOUT ReShade (see the -RenderDocCaptureOnly block). -RenderDocFrame
     # is the frame to capture (default 120; a frame that is never reached makes the run FAIL). NGX/DLSS does not start under
     # RenderDoc (E1.7a evidence: aa_fallback at frame 1), so the default is -RenderDocAaMode temporal at -RenderDocWidth x

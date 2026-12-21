@@ -104,3 +104,33 @@ function Assert-AddonHudObserve($trace, $addon, $caseName) {
     if ($resLines.Count -ne $demoSamples.Count -or $addonCheck.Count -ne $demoSamples.Count) { throw "${caseName}: add-on $($resLines.Count) addon_hud_resources / $($addonCheck.Count) addon_hud_check for $($demoSamples.Count) demo samples" }
     Write-Output ("ADDON_HUD_OBSERVE case=$caseName demo_samples=$($demoSamples.Count) paired=$paired pointers_equal=2/2 hud_pixels=$hudPixelsSeen addon_changed_min_pct=" + $minPercent.ToString('0.####', [cultureinfo]::InvariantCulture) + " max_changed_delta_vs_demo=$maxDelta threshold_pct=$($script:AddonHudMinChangedPercent) demo_tag=$tagStatus status=pass")
 }
+
+# E1.10 (criterion K1). The add-on initialises only Config + State + the core logger when OPTISCALER_ADDON_CORE_INIT=1. "No hooks" is MEASURED by
+# the add-on (API prologue hashes + module IAT, before vs after; hooks_installed = number of changed entries) and re-measured at shutdown.
+# Checks: exactly one core_init line (no error variants) with config=1 state=1 hooks_installed=0 logger=1 and a non-trivial measurement
+# (probes >= 10, iat_entries >= 10), exactly one core_shutdown with hooks_installed=0 logger_closed=1 after it, and the core log file
+# (OptiScaler-Core_<pid>.log) present in the results folder, non-empty, with no error-level line.
+function Assert-AddonCoreInit($addon, $caseDirectory, $caseName) {
+    if ($null -eq $addon) { throw "${caseName}: no add-on log" }
+    $initLines = @($addon | Where-Object { $_ -match '\bevent=core_init\b' })
+    if ($initLines.Count -ne 1) { throw "${caseName}: expected exactly one core_init line, saw $($initLines.Count) (OPTISCALER_ADDON_CORE_INIT unset or init failed): $($initLines -join ' | ')" }
+    if ($initLines[0] -notmatch '\bevent=core_init config=1 state=1 hooks_installed=0 logger=1 ini=([01]) probes=(\d+) iat_entries=(\d+) changed_prologues=0 changed_iat=0 core_log=(OptiScaler-Core_\d+\.log)$') {
+        throw "${caseName}: core_init does not report config=1 state=1 hooks_installed=0 logger=1 (changed_prologues=0 changed_iat=0): $($initLines[0])"
+    }
+    $ini = $Matches[1]; $probes = [int]$Matches[2]; $iatEntries = [int]$Matches[3]; $coreLogName = $Matches[4]
+    if ($probes -lt 10 -or $iatEntries -lt 10) { throw "${caseName}: core_init measurement is trivial (probes=$probes iat_entries=$iatEntries)" }
+    $shutdown = @($addon | Where-Object { $_ -match '\bevent=core_shutdown\b' })
+    if ($shutdown.Count -ne 1 -or $shutdown[0] -notmatch '\bevent=core_shutdown hooks_installed=0 changed_prologues=0 changed_iat=0 logger_closed=1$') {
+        throw "${caseName}: expected exactly one core_shutdown with hooks_installed=0 logger_closed=1, saw $($shutdown.Count): $($shutdown -join ' | ')"
+    }
+    $initIndex = [array]::IndexOf(@($addon), $initLines[0]); $shutdownIndex = [array]::IndexOf(@($addon), $shutdown[0])
+    if ($initIndex -lt 0 -or $shutdownIndex -le $initIndex) { throw "${caseName}: core_shutdown does not come after core_init" }
+    $coreLogs = @(Get-ChildItem -LiteralPath $caseDirectory -Filter 'OptiScaler-Core_*.log')
+    if ($coreLogs.Count -ne 1 -or $coreLogs[0].Name -ne $coreLogName) { throw "${caseName}: expected the core log $coreLogName in the results, found $(@($coreLogs | ForEach-Object { $_.Name }) -join ',')" }
+    if ($coreLogs[0].Length -le 0) { throw "${caseName}: core log $coreLogName is empty" }
+    $coreText = @(Get-Content -LiteralPath $coreLogs[0].FullName)
+    if (-not @($coreText | Where-Object { $_ -match 'OptiScaler core initialised inside the ReShade add-on' }).Count) { throw "${caseName}: core log has no initialisation line" }
+    $coreErrors = @($coreText | Where-Object { $_ -match '^\[[0-9:.]+\] \[E\] ' })
+    if ($coreErrors.Count) { throw "${caseName}: core log has $($coreErrors.Count) error-level line(s); first: $($coreErrors[0])" }
+    Write-Output "ADDON_CORE_INIT case=$caseName config=1 state=1 hooks_installed=0 probes=$probes iat_entries=$iatEntries ini=$ini core_log=$coreLogName core_log_bytes=$($coreLogs[0].Length) shutdown_hooks=0 status=pass"
+}

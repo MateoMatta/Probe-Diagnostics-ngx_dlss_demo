@@ -54,6 +54,10 @@
             if ($files.Count -ne 1) { throw "$($case.Name): expected one new $pattern, found $($files.Count)" }
             Copy-Item -LiteralPath $files[0].FullName -Destination $caseDirectory
         }
+        # E1.10: the core logger (spdlog) of the add-on core init writes OptiScaler-Core_<pid>.log next to the add-on; copied when present.
+        foreach ($coreLog in @(Get-ChildItem -LiteralPath $workingDirectory -Filter "OptiScaler-Core_$($process.Id).log" -ErrorAction SilentlyContinue)) {
+            Copy-Item -LiteralPath $coreLog.FullName -Destination $caseDirectory
+        }
         $reshadeLog = Join-Path $workingDirectory 'ReShade.log'
         if (-not (Test-Path -LiteralPath $reshadeLog -PathType Leaf)) { throw "$($case.Name): ReShade.log was not produced in $workingDirectory" }
         Copy-Item -LiteralPath $reshadeLog -Destination $caseDirectory
