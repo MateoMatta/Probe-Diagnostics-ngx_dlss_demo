@@ -8,7 +8,8 @@
 
 struct ID3D11Resource;
 struct ID3D11DeviceContext;
-namespace donut::engine { class IView; class ShaderFactory; struct Material; struct BufferGroup; }
+struct NVSDK_NGX_Parameter;
+namespace donut::engine { class IView; class ShaderFactory; class CommonRenderPasses; struct Material; struct BufferGroup; }
 
 namespace temporal_diagnostics
 {
@@ -19,6 +20,7 @@ namespace temporal_diagnostics
     bool enabled(nvrhi::IDevice* device);
     void log_frame_pacing(unsigned limit, int64_t intervalNs);
     void log_resize_request(unsigned step, int width, int height);
+    void log_aa_fallback(const char* from, const char* to);
     void log_scene_instance(const char* name, unsigned index, float x, float y, float z,
                             float sizeX, float sizeY, float sizeZ);
     void begin_frame(nvrhi::IDevice* device, uint64_t frame, const char* mode, int width, int height,
@@ -59,6 +61,15 @@ namespace temporal_diagnostics
                                    unsigned width, unsigned height,
                                    const std::vector<donut::engine::Material*>& materials,
                                    nvrhi::ITexture* previousDepth = nullptr, unsigned layer = 0);
+    // counts: RGBA32F additive tie/deeper counting target (see material_front_alpha_ps.hlsl main_tie/main_deeper).
+    // kind == nullptr: baseline tie pass; otherwise a control ("material" | "draw" | "primitive" | "positive").
+    // captureHash / passHash: draw-order hashes of the capture pass and of the counting pass that produced counts.
+    bool capture_scene_alpha_ties(nvrhi::IDevice* device, nvrhi::ITexture* counts, unsigned width, unsigned height,
+                                  unsigned layer, const char* kind, uint64_t captureHash, uint64_t passHash);
+    // Logs and returns an FNV-1a 64 hash of the ordered (draw id, material, buffer group, index range, vertex start) list.
+    uint64_t log_scene_alpha_draw_order(const char* pass, unsigned layer, const std::vector<SceneAlphaDraw>& draws);
+    bool capture_scene_alpha_limit(nvrhi::IDevice* device, nvrhi::ITexture* counts, unsigned width, unsigned height,
+                                   unsigned layers);
     void capture_scene_no_alpha_coverage(nvrhi::IDevice* device, nvrhi::ITexture* depth,
                                          unsigned width, unsigned height);
     void capture_scene_material_map(nvrhi::IDevice* device, nvrhi::ITexture* texture, unsigned map,
@@ -95,6 +106,38 @@ namespace temporal_diagnostics
                          ID3D11Resource* motion, ID3D11Resource* exposure, unsigned width, unsigned height,
                          unsigned offsetX, unsigned offsetY, float jitterX, float jitterY,
                          float motionScaleX, float motionScaleY, bool reset);
+    // Stage 1 (c): every field of NVSDK_NGX_D3D11_DLSS_Eval_Params the demo hands to DLSS, plus the view's
+    // projection (planes/FOV), so Stage 2 knows which optional inputs a DX11 title may or may not provide.
+    struct DlssEvalContract
+    {
+        unsigned renderWidth = 0, renderHeight = 0;
+        unsigned colorBase[2] = {}, depthBase[2] = {}, motionBase[2] = {}, translucencyBase[2] = {};
+        unsigned biasColorBase[2] = {}, outputBase[2] = {};
+        float jitter[2] = {}, motionScale[2] = {};
+        int reset = 0;
+        float preExposure = 0.f, exposureScale = 0.f, frameTimeDeltaMs = 0.f;
+        int indicatorInvertX = 0, indicatorInvertY = 0, toneMapperType = 0;
+        const void* transparencyMask = nullptr;
+        const void* biasCurrentColorMask = nullptr;
+        const void* particleMask = nullptr;
+        const void* animatedTextureMask = nullptr;
+        const void* motionVectors3D = nullptr;
+        const void* depthHighRes = nullptr;
+        const void* positionViewSpace = nullptr;
+        const void* rayTracingHitDistance = nullptr;
+        const void* motionVectorsReflections = nullptr;
+    };
+    void log_dlss_eval_contract(const DlssEvalContract& contract, const donut::engine::IView* view);
+    // Stage 1 (c): readback of the NGX parameter object after NGX_D3D11_EVALUATE_DLSS_EXT, MV sanity counts on the DLSS
+    // motion-vector input, and the jitter step between consecutive evaluates (tracked on every evaluate, logged on sampled ones).
+    void log_ngx_param_readback(const NVSDK_NGX_Parameter* params, const DlssEvalContract& contract, ID3D11Resource* color,
+                                ID3D11Resource* output, ID3D11Resource* depth, ID3D11Resource* motion);
+    void log_mv_sanity(ID3D11DeviceContext* context, ID3D11Resource* motion, unsigned width, unsigned height,
+                       unsigned offsetX, unsigned offsetY, float motionScaleX, float motionScaleY);
+    // E1.3: MV sanity on a named stage (pre_clear / post_render_mv) straight from the nvrhi motion texture.
+    void log_mv_sanity_stage(nvrhi::IDevice* device, nvrhi::ITexture* motion, unsigned width, unsigned height,
+                             unsigned offsetX, unsigned offsetY, const char* stage);
+    void track_dlss_jitter(unsigned width, unsigned height, float jitterX, float jitterY, bool reset);
     void log_dlss_result(unsigned result);
     bool prepare_dlss_output_test(ID3D11DeviceContext* context, ID3D11Resource* output);
     void verify_dlss_output_test(ID3D11DeviceContext* context, ID3D11Resource* output, bool evaluationSucceeded);
@@ -103,5 +146,10 @@ namespace temporal_diagnostics
     void restore_output_influence_source(nvrhi::IDevice* device, nvrhi::ITexture* source, nvrhi::ITexture* target);
     void finish_output_influence_test(nvrhi::IDevice* device, nvrhi::ITexture* target);
     void verify_combined_diagnostics(nvrhi::IDevice* device, nvrhi::ITexture* source, nvrhi::ITexture* backBuffer);
+    // Stage 1 (c): synthetic HUD (opaque + 50% alpha rectangles) drawn into the backbuffer, with a HUD-less copy of the
+    // backbuffer taken just before and a HUD opacity mask (0 / 1.0 opaque / 0.5 translucent), verified by readback.
+    void draw_diagnostic_hud(nvrhi::IDevice* device, nvrhi::ICommandList* commandList,
+                             donut::engine::CommonRenderPasses* passes, nvrhi::IFramebuffer* framebuffer,
+                             const nvrhi::Viewport& viewport);
 }
 #endif

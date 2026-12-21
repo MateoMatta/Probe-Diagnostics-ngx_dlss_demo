@@ -251,6 +251,12 @@ public:
 
 class DiagnosticFrontAlphaPass : public DiagnosticMaterialIdPass, public IGeometryDrawObserver
 {
+public:
+    // Capture: the existing candidate/peel passes. Tie / Deeper: depth-test-free additive counting passes.
+    enum class Mode { Capture, Tie, Deeper };
+private:
+    Mode m_Mode = Mode::Capture;
+    nvrhi::TextureHandle m_PreviousIdentity[3];
     nvrhi::TextureHandle m_PreviousDepth;
     nvrhi::BufferHandle m_DrawIdBuffer;
     std::unordered_map<const BufferGroup*, uint32_t> m_BufferGroups;
@@ -268,14 +274,28 @@ protected:
             temporal_diagnostics::fail_scene_subpixel("alpha_primitive_topology");
             return nullptr;
         }
-        return pipeline;
+        if (m_Mode == Mode::Capture)
+            return pipeline;
+        auto desc = pipeline->GetDesc();
+        desc.renderState.depthStencilState.depthEnable = false;
+        desc.renderState.depthStencilState.depthWriteMask = nvrhi::DepthStencilState::DEPTH_WRITE_MASK_ZERO;
+        desc.renderState.blendState.alphaToCoverage = false;
+        desc.renderState.blendState.blendEnable[0] = true;
+        desc.renderState.blendState.srcBlend[0] = nvrhi::BlendState::BLEND_ONE;
+        desc.renderState.blendState.destBlend[0] = nvrhi::BlendState::BLEND_ONE;
+        desc.renderState.blendState.blendOp[0] = nvrhi::BlendState::BLEND_OP_ADD;
+        desc.renderState.blendState.srcBlendAlpha[0] = nvrhi::BlendState::BLEND_ONE;
+        desc.renderState.blendState.destBlendAlpha[0] = nvrhi::BlendState::BLEND_ONE;
+        desc.renderState.blendState.blendOpAlpha[0] = nvrhi::BlendState::BLEND_OP_ADD;
+        return m_Device->createGraphicsPipeline(desc, framebuffer);
     }
     nvrhi::ShaderHandle CreatePixelShader(ShaderFactory& shaders, const IView*, const CreateParameters&,
                                            MaterialDomain) override
     {
+        const char* entry = m_Mode == Mode::Tie ? "main_tie" : m_Mode == Mode::Deeper ? "main_deeper" :
+                            m_PreviousDepth ? "main_peel" : "main";
         return shaders.CreateShader(ShaderLocation::FRAMEWORK, "passes/material_front_alpha_ps.hlsl",
-                                    m_PreviousDepth ? "main_peel" : "main",
-                                    nullptr, nvrhi::ShaderType::SHADER_PIXEL);
+                                    entry, nullptr, nvrhi::ShaderType::SHADER_PIXEL);
     }
     void CreateViewBindings(nvrhi::BindingLayoutHandle& layout, nvrhi::BindingSetHandle& set,
                             const CreateParameters& params) override
@@ -285,12 +305,22 @@ protected:
         bindings.PS = { nvrhi::BindingSetItem::ConstantBuffer(1, m_GBufferCB),
                         nvrhi::BindingSetItem::ConstantBuffer(2, m_DrawIdBuffer) };
         if (m_PreviousDepth) bindings.PS.push_back(nvrhi::BindingSetItem::Texture_SRV(4, m_PreviousDepth));
+        if (m_Mode == Mode::Tie)
+            for (uint32_t i = 0; i < 3; ++i)
+                bindings.PS.push_back(nvrhi::BindingSetItem::Texture_SRV(5 + i, m_PreviousIdentity[i]));
         bindings.trackLiveness = params.trackLiveness;
         nvrhi::utils::CreateBindingSetAndLayout(m_Device, bindings, layout, set);
     }
 public:
     using DiagnosticMaterialIdPass::DiagnosticMaterialIdPass;
     void SetPreviousDepth(nvrhi::ITexture* depth) { m_PreviousDepth = depth; }
+    void SetMode(Mode mode) { m_Mode = mode; }
+    void SetPreviousIdentity(nvrhi::ITexture* material, nvrhi::ITexture* positionPrimitive, nvrhi::ITexture* draw)
+    {
+        m_PreviousIdentity[0] = material;
+        m_PreviousIdentity[1] = positionPrimitive;
+        m_PreviousIdentity[2] = draw;
+    }
     bool PrepareDrawIdentity(const std::vector<MeshInfo*>& meshes)
     {
         m_DrawIdBuffer = m_Device->createBuffer(
@@ -392,6 +422,8 @@ struct UIData
     bool                                  DiagnosticClearStencil = false;
     bool                                  DiagnosticHistoryResets = false;
     bool                                  DiagnosticResize = false;
+    bool                                  DiagnosticHud = false;
+    bool                                  DiagnosticNoMvClear = false; // E1.3: skip the frame-1 MV clear (diagnostic only)
     bool                                  ShaderReloadRequested = false;
     bool                                  EnableProceduralSky = true;
     bool                                  EnableBloom = true;
@@ -471,7 +503,7 @@ private:
     nvrhi::CommandListHandle            m_CommandList;
     bool                                m_PreviousViewsValid = false;
     FPSCamera                           m_Camera;
-    dm::affine3                         m_CameraPreviousMatrix;
+    dm::affine3                         m_CameraPreviousMatrix = dm::affine3::identity(); // E1.3: was uninitialized (affine() {}), read before the first AdvanceFrame
     degrees_f                           m_CameraVerticalFov = 60.f;
     float3                              m_AmbientTop = 0.f;
     float3                              m_AmbientBottom = 0.f;
@@ -480,6 +512,7 @@ private:
     int                                 m_FrameIndex = 0;
 #if USE_DX11
     uint64_t                            m_DiagnosticFrame = 0;
+    bool                                m_DiagnosticAaFallbackLogged = false;
     int64_t                             m_DiagnosticFrameIntervalNs = 0;
     float                               m_DiagnosticAnimationDeltaSeconds = 0.f;
     unsigned                            m_DiagnosticResizeStep = 0;
@@ -918,7 +951,9 @@ public:
             // account for the change in viewport and pixel offsets !
             renderPlanarViewPrevious->SetViewport(renderViewport);
             renderPlanarViewPrevious->SetPixelOffset(pixelOffset);
-            renderPlanarViewPrevious->SetMatrices(m_CameraPreviousMatrix, projection);
+            // E1.3: with no valid previous frame (first frame, resets) the previous view is the current one, so the G-buffer
+            // motion vectors are defined (zero) instead of depending on an unset/stale matrix.
+            renderPlanarViewPrevious->SetMatrices(m_PreviousViewsValid ? m_CameraPreviousMatrix : m_Camera.GetWorldToViewMatrix(), projection);
 
             renderPlanarView->SetMatrices(m_Camera.GetWorldToViewMatrix(), projection);
         }
@@ -1210,11 +1245,19 @@ public:
         float lodBias                 = 0.f;
         bool preTonemapping           = true;
 
+        // E1.2: DLSS requested but unavailable -> traced once as event=aa_fallback (V2 fails any case that has it).
+        // OPTISCALER_DEMO_HIDE_DLSS=1 (V2 -DiagnosticHideDlss) forces this path as a negative control.
+        bool diagnosticAaFallback = false;
+        static const bool diagnosticHideDlss = [] {
+            wchar_t value[8] {};
+            return GetEnvironmentVariableW(L"OPTISCALER_DEMO_HIDE_DLSS", value, 8) == 1 && value[0] == L'1';
+        }();
         if ((m_ui.AntiAliasingMode == UIData::AntiAliasingMode::DLSS) &&
-            (!m_NGXWrapper || !m_NGXWrapper->IsDLSSAvailable()))
+            (diagnosticHideDlss || !m_NGXWrapper || !m_NGXWrapper->IsDLSSAvailable()))
         {
             log::warning("DLSS is not available. Falling back to TemporalAA.");
             m_ui.AntiAliasingMode = UIData::AntiAliasingMode::TEMPORAL;
+            diagnosticAaFallback = true;
         }
 
         // DLSS INTEGRATION POINT
@@ -1642,6 +1685,85 @@ public:
                                     auto frontDepthDesc = sources[4]->GetDesc();
                                     frontDepthDesc.debugName = "SceneFrontAlphaDepth";
                                     nvrhi::TextureHandle previousDepth;
+                                    nvrhi::TextureHandle previousColor, previousPositionPrimitive, previousDrawId;
+                                    size_t alphaDrawCount = 0;
+                                    unsigned completedLayers = 0;
+                                    // Draw-order hash of the capture pass of the current layer, and of the last counting pass run.
+                                    uint64_t captureOrderHash = 0, lastCountHash = 0;
+                                    unsigned hashLayer = 0;
+                                    // Depth-test-free additive pass over the same draws: counts fragments tied with / deeper than previousDepth.
+                                    auto runAlphaCount = [&](DiagnosticFrontAlphaPass::Mode mode, nvrhi::ITexture* depthIn,
+                                                             nvrhi::ITexture* idMaterial, nvrhi::ITexture* idPosition,
+                                                             nvrhi::ITexture* idDraw, const char* name) -> nvrhi::TextureHandle
+                                    {
+                                        auto countDesc = frontColorDesc;
+                                        countDesc.debugName = name;
+                                        auto counts = GetDevice()->createTexture(countDesc);
+                                        if (!counts)
+                                        {
+                                            temporal_diagnostics::fail_scene_subpixel("create_alpha_count_targets");
+                                            return nullptr;
+                                        }
+                                        FramebufferFactory countFramebuffer(GetDevice());
+                                        countFramebuffer.RenderTargets = { counts };
+                                        DiagnosticFrontAlphaPass countPass(GetDevice(), m_CommonPasses, m_CommandList);
+                                        countPass.SetMode(mode);
+                                        countPass.SetPreviousDepth(depthIn);
+                                        countPass.SetPreviousIdentity(idMaterial, idPosition, idDraw);
+                                        if (!countPass.PrepareDrawIdentity(m_Scene->GetMeshes()))
+                                        {
+                                            temporal_diagnostics::fail_scene_subpixel("prepare_alpha_count_identity");
+                                            return nullptr;
+                                        }
+                                        countPass.Init(*m_ShaderFactory, countFramebuffer, *m_View, referenceParams);
+                                        m_CommandList->clearTextureFloat(counts, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                        RenderCompositeView(m_CommandList, m_View.get(), m_ViewPrevious.get(), countFramebuffer,
+                                            *m_OpaqueDrawStrategy, countPass, name, false, &countPass);
+                                        if (!countPass.ValidDraws() || countPass.Draws().size() != alphaDrawCount)
+                                        {
+                                            temporal_diagnostics::fail_scene_subpixel("alpha_count_draw_identity");
+                                            return nullptr;
+                                        }
+                                        lastCountHash = temporal_diagnostics::log_scene_alpha_draw_order(name, hashLayer, countPass.Draws());
+                                        return counts;
+                                    };
+                                    // Identity terms are material (t5.x), primitive (t6.w) and draw (t7.x). zeroIdentity has no valid
+                                    // material or draw id (both are >= 1); minusOneIdentity puts -1 in every channel, so t6.w (a float
+                                    // converted from an unsigned SV_PrimitiveID) can never match a real primitive.
+                                    nvrhi::TextureHandle zeroIdentity, minusOneIdentity;
+                                    // One control per identity term plus a positive control, all with the capture pass's draw order.
+                                    auto runTieControls = [&](unsigned layer, nvrhi::ITexture* depthIn, nvrhi::ITexture* idMaterial,
+                                                              nvrhi::ITexture* idPosition, nvrhi::ITexture* idDraw) -> bool
+                                    {
+                                        struct Control { const char* kind; const char* name; nvrhi::ITexture* m; nvrhi::ITexture* p; nvrhi::ITexture* d; };
+                                        const Control controls[] = {
+                                            { "material", "SceneAlphaTieControlMaterial", zeroIdentity, idPosition, idDraw },
+                                            { "draw", "SceneAlphaTieControlDraw", idMaterial, idPosition, zeroIdentity },
+                                            { "primitive", "SceneAlphaTieControlPrimitive", idMaterial, minusOneIdentity, idDraw },
+                                            { "positive", "SceneAlphaTieControlPositive", idMaterial, idPosition, idDraw } };
+                                        hashLayer = layer;
+                                        for (const auto& control : controls)
+                                        {
+                                            auto counts = runAlphaCount(DiagnosticFrontAlphaPass::Mode::Tie, depthIn, control.m, control.p,
+                                                control.d, control.name);
+                                            if (!counts) return false;
+                                            temporal_diagnostics::capture_scene_alpha_ties(GetDevice(), counts, renderSize.x, renderSize.y,
+                                                layer, control.kind, captureOrderHash, lastCountHash);
+                                        }
+                                        return true;
+                                    };
+                                    {
+                                        auto zeroDesc = frontColorDesc;
+                                        zeroDesc.debugName = "SceneAlphaTieZeroIdentity";
+                                        zeroIdentity = GetDevice()->createTexture(zeroDesc);
+                                        zeroDesc.debugName = "SceneAlphaTieMinusOneIdentity";
+                                        minusOneIdentity = GetDevice()->createTexture(zeroDesc);
+                                        if (zeroIdentity && minusOneIdentity)
+                                        {
+                                            m_CommandList->clearTextureFloat(zeroIdentity, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                            m_CommandList->clearTextureFloat(minusOneIdentity, nvrhi::AllSubresources, nvrhi::Color(-1.f));
+                                        }
+                                    }
                                     for (unsigned layer = 0; layer < 8; ++layer)
                                     {
                                         if (!primitiveIdsRepresentable)
@@ -1682,10 +1804,53 @@ public:
                                             temporal_diagnostics::fail_scene_subpixel("alpha_draw_identity");
                                             break;
                                         }
+                                        hashLayer = layer;
+                                        captureOrderHash = temporal_diagnostics::log_scene_alpha_draw_order("capture", layer, frontPass.Draws());
                                         temporal_diagnostics::capture_scene_front_alpha(GetDevice(), frontColor, frontDepth,
                                             frontGradients, frontPositionPrimitive, frontDrawId, frontPass.Draws(), frontPass.Groups(),
                                             renderSize.x, renderSize.y, m_Scene->GetMaterials(), previousDepth, layer);
+                                        alphaDrawCount = frontPass.Draws().size();
+                                        if (layer > 0)
+                                        {
+                                            if (!zeroIdentity || !minusOneIdentity)
+                                            {
+                                                temporal_diagnostics::fail_scene_subpixel("create_alpha_tie_control");
+                                                break;
+                                            }
+                                            auto ties = runAlphaCount(DiagnosticFrontAlphaPass::Mode::Tie, previousDepth,
+                                                previousColor, previousPositionPrimitive, previousDrawId, "SceneAlphaTies");
+                                            if (!ties) break;
+                                            temporal_diagnostics::capture_scene_alpha_ties(GetDevice(), ties, renderSize.x,
+                                                renderSize.y, layer, nullptr, captureOrderHash, lastCountHash);
+                                            if (!runTieControls(layer, previousDepth, previousColor, previousPositionPrimitive, previousDrawId))
+                                                break;
+                                        }
                                         previousDepth = frontDepth;
+                                        previousColor = frontColor;
+                                        previousPositionPrimitive = frontPositionPrimitive;
+                                        previousDrawId = frontDrawId;
+                                        ++completedLayers;
+                                    }
+                                    if (completedLayers == 8)
+                                    {
+                                        // Ties against the 8th layer, then what the 8-layer limit leaves unobserved.
+                                        hashLayer = 8;
+                                        auto ties = runAlphaCount(DiagnosticFrontAlphaPass::Mode::Tie, previousDepth,
+                                            previousColor, previousPositionPrimitive, previousDrawId, "SceneAlphaTiesAfterLimit");
+                                        if (ties)
+                                        {
+                                            temporal_diagnostics::capture_scene_alpha_ties(GetDevice(), ties, renderSize.x,
+                                                renderSize.y, 8, nullptr, captureOrderHash, lastCountHash);
+                                            runTieControls(8, previousDepth, previousColor, previousPositionPrimitive, previousDrawId);
+                                        }
+                                        if (ties)
+                                        {
+                                            auto deeper = runAlphaCount(DiagnosticFrontAlphaPass::Mode::Deeper, previousDepth,
+                                                nullptr, nullptr, nullptr, "SceneAlphaLimit");
+                                            if (deeper)
+                                                temporal_diagnostics::capture_scene_alpha_limit(GetDevice(), deeper,
+                                                    renderSize.x, renderSize.y, 8);
+                                        }
                                     }
                                     auto coverageColor = GetDevice()->createTexture(sources[0]->GetDesc());
                                     auto coverageIdDesc = sources[0]->GetDesc();
@@ -1803,6 +1968,7 @@ public:
         {
             log::warning("DLSS is not available.  NGX wasn't initialized, or scale factor recommended DLSS to be off as perf too high.");
             m_ui.AntiAliasingMode = UIData::AntiAliasingMode::TEMPORAL;
+            diagnosticAaFallback = true;
         }
 
 #if USE_DX11
@@ -1820,6 +1986,11 @@ public:
                                                m_DiagnosticTimedStep, m_DiagnosticElapsedMs, diagnosticReset,
                                                diagnosticCut, diagnosticRecovery, m_DiagnosticFrameIntervalNs,
                                                m_DiagnosticAnimationDeltaSeconds);
+            if (diagnosticAaFallback && !m_DiagnosticAaFallbackLogged)
+            {
+                m_DiagnosticAaFallbackLogged = true;
+                temporal_diagnostics::log_aa_fallback("dlss", "temporal");
+            }
             temporal_diagnostics::log_gbuffer(GetDevice(), m_RenderTargets->m_GBufferDiffuse,
                 m_RenderTargets->m_GBufferSpecular, m_RenderTargets->m_GBufferNormals,
                 m_RenderTargets->m_MotionVectors, renderSize.x, renderSize.y, renderOffset.x, renderOffset.y);
@@ -1834,9 +2005,31 @@ public:
             if (m_ui.DiagnosticClearStencil && temporal_diagnostics::enabled(GetDevice()))
                 temporal_diagnostics::clear_stencil(GetDevice(), m_RenderTargets->m_Depth);
 #endif
+#if USE_DX11
+            // E1.3: MV texture exactly as the G-buffer pass left it, before RenderMotionVectors / the clear below.
+            if (temporal_diagnostics::enabled(GetDevice()) && !m_PreviousViewsValid)
+                temporal_diagnostics::log_mv_sanity_stage(GetDevice(), m_RenderTargets->m_MotionVectors, renderSize.x, renderSize.y,
+                    renderOffset.x, renderOffset.y, "pre_clear");
+#endif
             if (m_PreviousViewsValid)
             {
                 m_TemporalAntiAliasingPass->RenderMotionVectors(m_CommandList, *m_View, *m_ViewPrevious);
+            }
+            else if (m_ui.DiagnosticNoMvClear)
+            {
+                // E1.3 diagnostic: no clear; run RenderMotionVectors with the (possibly unset) previous view so its effect is observable.
+                m_TemporalAntiAliasingPass->RenderMotionVectors(m_CommandList, *m_View, *m_ViewPrevious);
+#if USE_DX11
+                if (temporal_diagnostics::enabled(GetDevice()))
+                    temporal_diagnostics::log_mv_sanity_stage(GetDevice(), m_RenderTargets->m_MotionVectors, renderSize.x, renderSize.y,
+                        renderOffset.x, renderOffset.y, "post_render_mv");
+#endif
+            }
+            else
+            {
+                // No valid previous view: the G-buffer pass wrote motion against an unset previous matrix (mv_sanity saw
+                // 65504 px vectors on frame 1). DLSS resets on this frame and ignores them, so hand it defined zero motion.
+                m_CommandList->clearTextureFloat(m_RenderTargets->m_MotionVectors, nvrhi::AllSubresources, nvrhi::Color(0.f));
             }
 
 #if USE_DX11
@@ -1940,6 +2133,10 @@ public:
         }
         if (preTonemapping && m_ui.AntiAliasingMode == UIData::AntiAliasingMode::DLSS && temporal_diagnostics::enabled(GetDevice()))
             temporal_diagnostics::verify_combined_diagnostics(GetDevice(), finalTonemappedColor, framebufferTexture);
+        // Synthetic game-like HUD: copies the HUD-less backbuffer, draws the HUD and its opacity mask, then verifies them.
+        // Runs after the consumer-binding checks above because those inspect the last bound blit state.
+        if (m_ui.DiagnosticHud && temporal_diagnostics::enabled(GetDevice()))
+            temporal_diagnostics::draw_diagnostic_hud(GetDevice(), m_CommandList, m_CommonPasses.get(), framebuffer, windowViewport);
 #endif
         m_ToneMappingPass->SaveCurrentState(m_CommandList);
 
@@ -2065,6 +2262,14 @@ bool ProcessCommandLine(DeviceCreationParameters& deviceParams, UIData& uiData, 
             else if (!lstrcmpW(szArglist[i], L"-diagnostic-resize"))
             {
                 uiData.DiagnosticResize = true;
+            }
+            else if (!lstrcmpW(szArglist[i], L"-diagnostic-hud"))
+            {
+                uiData.DiagnosticHud = true;
+            }
+            else if (!lstrcmpW(szArglist[i], L"-diagnostic-no-mv-clear"))
+            {
+                uiData.DiagnosticNoMvClear = true;
             }
             else if (!lstrcmpW(szArglist[i], L"-aamode"))
             {

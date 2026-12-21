@@ -4,6 +4,8 @@ This repository is a non-commercial, educational, and research diagnostic fork o
 It incorporates, links against, or interacts with third-party software components under their respective terms, including:
 1. NVIDIA RTX SDKs / NGX Sample (Copyright (c) NVIDIA Corporation)
 2. ReShade API & SDK (Copyright (c) Patrick Mours / Crosire, BSD 3-Clause License)
+3. Ideas from GITC-Uplift (Copyright (c) 2026 Hussain Abdullah, MIT License; see section 3). Original code, no files copied.
+4. Conceptual reference only: iMMERSE / MartysMods Launchpad (Copyright (c) Pascal Gilcher, all rights reserved). No code, shaders or assets are copied or redistributed.
 
 This repository is NOT intended for commercial distribution or monetary gain. All third-party copyrights, trademarks, and license terms remain the property of their respective owners.
 
@@ -147,3 +149,46 @@ This supplement is an exhibit to the Agreement and is incorporated as an integra
 (b)	No Combination Marks or Similar Marks.  You agree not to (a) combine NVIDIA Marks with any other content without NVIDIA’s prior written approval, or (b) use any other trademark, trade name, or other designation of source which creates a likelihood of confusion with NVIDIA Marks.
 
 (v. March 14, 2024)
+
+================================================================================
+3. GITC-UPLIFT LICENSE (MIT License) - credited for inspiration
+================================================================================
+
+https://github.com/ghostinthecamera/GITC-Uplift
+The diagnostics in ngx_dlss_demo/NgxParamReader.h and the mv_sanity / jitter_delta
+events in ngx_dlss_demo/TemporalDiagnostics.cpp are original code inspired by ideas
+from GITC-Uplift. Its license is reproduced here for attribution:
+
+MIT License
+
+Copyright (c) 2026 Hussain Abdullah
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+4. iMMERSE / MARTYSMODS LAUNCHPAD - conceptual reference only
+================================================================================
+
+https://github.com/martymcmodding/iMMERSE - Copyright (c) Pascal Gilcher. All rights reserved.
+This repository does not include, copy, modify or redistribute any iMMERSE file.
+It was read only to understand, at a conceptual level, how a ReShade effect derives
+optical-flow motion vectors and normals. Any future interoperability would rely on
+the user's own installed copy, under its own license.
+
+This repository remains non-commercial research software. This notice is not legal advice.

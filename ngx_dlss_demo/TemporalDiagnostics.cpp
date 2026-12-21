@@ -1,5 +1,6 @@
 #include "TemporalDiagnostics.h"
 #include "IdentitySelfTest.h"
+#include "NgxParamReader.h"
 
 #if USE_DX11
 #include <Windows.h>
@@ -8,6 +9,7 @@
 #include <dxgi.h>
 #include <donut/core/log.h>
 #include <donut/core/vfs/VFS.h>
+#include <donut/engine/CommonRenderPasses.h>
 #include <donut/engine/ShaderFactory.h>
 #include <donut/engine/SceneTypes.h>
 #include <donut/engine/View.h>
@@ -24,10 +26,12 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 using namespace donut::math;
+#include <donut/shaders/blit_cb.h>
 #include <donut/shaders/gbuffer_cb.h>
 #include <donut/shaders/material_cb.h>
 
@@ -147,6 +151,7 @@ namespace
         bool active = false;
         bool sampled = false;
         bool writeFailed = false;
+        uint64_t lines = 0;   // E1.2: lines successfully written before trace_end
         uint64_t frame = 0;
         char lastMode[16] = {};
         char lastQuality[16] = {};
@@ -202,6 +207,18 @@ namespace
 
         ~Logger()
         {
+            // E1.2 (A14): closing marker. lines=N counts every line written before this one, so V2 can compare it with
+            // the file; write_failed=1 means an earlier write/flush failed (best effort: the marker may then be absent).
+            if (file != nullptr && active)
+            {
+                if (writeFailed)
+                {
+                    fprintf(file, "event=trace_end lines=%llu write_failed=1\n", static_cast<unsigned long long>(lines));
+                    fflush(file);
+                }
+                else
+                    write("event=trace_end lines=%llu write_failed=0", static_cast<unsigned long long>(lines));
+            }
             if (file != nullptr && fclose(file) != 0)
                 OutputDebugStringA("Temporal diagnostics: failed to close log\n");
         }
@@ -229,7 +246,9 @@ namespace
                 donut::log::error("Temporal diagnostics: log write or flush failed");
                 OutputDebugStringA("Temporal diagnostics: log write or flush failed\n");
                 writeFailed = true;
+                return;
             }
+            ++lines;
         }
     };
 
@@ -1066,6 +1085,13 @@ bool enabled(nvrhi::IDevice* device)
 void log_frame_pacing(unsigned limit, int64_t intervalNs)
 {
     logger().write("event=frame_pacing limit=%u interval_ns=%lld", limit, static_cast<long long>(intervalNs));
+}
+
+// E1.2 (A1): DemoMain reports that DLSS was requested but unavailable and the demo fell back to temporal AA.
+// V2 fails any case that contains this line.
+void log_aa_fallback(const char* from, const char* to)
+{
+    logger().write("event=aa_fallback from=%s to=%s status=error", from, to);
 }
 
 void log_resize_request(unsigned step, int width, int height)
@@ -3194,6 +3220,38 @@ void capture_scene_material_reference(nvrhi::IDevice* device, nvrhi::ITexture* c
     result.error = nullptr;
 }
 
+static uint64_t sceneAlphaCovered[8] {};
+static bool sceneAlphaCoveredValid[8] {};
+struct SceneAlphaTieBaseline { uint64_t same, distinct, tiePixels; bool valid; };
+static SceneAlphaTieBaseline sceneAlphaTieBaseline[9] {};
+
+uint64_t log_scene_alpha_draw_order(const char* pass, unsigned layer, const std::vector<SceneAlphaDraw>& draws)
+{
+    uint64_t hash = 1469598103934665603ull;
+    auto mix = [&hash](uint64_t value) {
+        for (int i = 0; i < 8; ++i)
+        {
+            hash ^= (value >> (i * 8)) & 0xffu;
+            hash *= 1099511628211ull;
+        }
+    };
+    for (size_t i = 0; i < draws.size(); ++i)
+    {
+        const auto& d = draws[i];
+        mix(i + 1);
+        mix(d.materialId);
+        mix(d.bufferGroup);
+        mix(d.indexStart);
+        mix(d.indexCount);
+        mix(d.vertexStart);
+        mix(d.firstInstance);
+        mix(d.instanceCount);
+    }
+    logger().write("event=scene_alpha_draw_order pass=%s layer=%u draws=%llu hash=%016llx", pass, layer,
+                   static_cast<unsigned long long>(draws.size()), static_cast<unsigned long long>(hash));
+    return hash;
+}
+
 void capture_scene_front_alpha(nvrhi::IDevice* device, nvrhi::ITexture* color, nvrhi::ITexture* depth,
                                nvrhi::ITexture* gradients, nvrhi::ITexture* positionPrimitive,
                                nvrhi::ITexture* drawId, const std::vector<SceneAlphaDraw>& draws,
@@ -3386,6 +3444,11 @@ void capture_scene_front_alpha(nvrhi::IDevice* device, nvrhi::ITexture* color, n
         logger().write("event=scene_alpha_observation_row layer=%u row=%u width=%u data=%s",
                        layer, y, width, observationRow.c_str());
     }
+    if (layer < 8)
+    {
+        sceneAlphaCovered[layer] = covered;
+        sceneAlphaCoveredValid[layer] = true;
+    }
     const bool pass = alphaMismatch == 0 && (layer > 0 || (covered >= 1000 && below >= 100 && matched >= 100 &&
                                                            nonzeroGradient > 0 && nonzeroPrimitive > 0));
     logger().write("event=scene_alpha_observation_result layer=%u status=%s covered=%llu "
@@ -3404,6 +3467,148 @@ void capture_scene_front_alpha(nvrhi::IDevice* device, nvrhi::ITexture* color, n
                        layer, pass ? "pass" : "error", static_cast<unsigned long long>(count),
                        static_cast<unsigned long long>(covered), static_cast<unsigned long long>(below),
                        static_cast<unsigned long long>(matched), static_cast<unsigned long long>(alphaMismatch));
+}
+
+// Classifies the fragments that main_peel discards because their D24 depth equals the previous layer's depth.
+// R = fragments identical (draw, primitive, material) to the previous layer's captured fragment, G = other fragments.
+// Ties and remaining pixels are findings; status=error only means an internal failure.
+bool capture_scene_alpha_ties(nvrhi::IDevice* device, nvrhi::ITexture* counts, unsigned width, unsigned height,
+                              unsigned layer, const char* kind, uint64_t captureHash, uint64_t passHash)
+{
+    const bool control = kind != nullptr;
+    const char* eventName = control ? "scene_alpha_tie_control" : "scene_alpha_tie_result";
+    auto fail = [eventName, layer](const char* stage) {
+        logger().write("event=%s layer=%u status=error stage=%s", eventName, layer, stage);
+        return false;
+    };
+    const size_t count = static_cast<size_t>(width) * height;
+    if (!device || !counts || layer == 0 || layer > 8 || !sceneAlphaCoveredValid[layer - 1])
+        return fail("arguments");
+    auto* context = static_cast<ID3D11DeviceContext*>(device->getNativeObject(nvrhi::ObjectTypes::D3D11_DeviceContext));
+    ColorStats stats;
+    std::vector<uint8_t> pixels;
+    if (!sample_color(context, native(counts), width, height, 0, 0, "scene_alpha_ties", stats, &pixels, false) ||
+        stats.nonfinite != 0 || pixels.size() != count * 16)
+        return fail("readback");
+    uint64_t ties = 0, same = 0, distinct = 0, tiePixels = 0, distinctPixels = 0;
+    // Every pixel with at least one tie fragment is logged as a horizontal run (no cap); distinct pixels also individually.
+    unsigned runX = 0, runY = 0, runLen = 0;
+    for (size_t p = 0; p < count; ++p)
+    {
+        float value[4] {};
+        memcpy(value, &pixels[p * 16], sizeof(value));
+        if (value[0] < 0.f || value[1] < 0.f || value[2] < 0.f || value[0] != std::floor(value[0]) ||
+            value[1] != std::floor(value[1]) || value[3] != 0.f)
+            return fail("count_value");
+        const uint64_t s = static_cast<uint64_t>(value[0]), d = static_cast<uint64_t>(value[1]);
+        const unsigned px = static_cast<unsigned>(p % width), py = static_cast<unsigned>(p / width);
+        const bool isTie = s != 0 || d != 0;
+        if (isTie)
+        {
+            ++tiePixels;
+            ties += s + d;
+            same += s;
+            distinct += d;
+        }
+        if (!control)
+        {
+            if (isTie)
+            {
+                if (runLen == 0) { runX = px; runY = py; }
+                ++runLen;
+            }
+            if (runLen != 0 && (!isTie || px + 1 == width))
+            {
+                logger().write("event=scene_alpha_tie_run layer=%u y=%u x=%u len=%u", layer, runY, runX, runLen);
+                runLen = 0;
+            }
+        }
+        if (d != 0)
+        {
+            ++distinctPixels;
+            if (!control)
+            {
+                logger().write("event=scene_alpha_tie_pixel layer=%u x=%u y=%u same_primitive=%llu distinct_primitive=%llu "
+                               "distinct_draw_id_sum=%.0f", layer, static_cast<unsigned>(p % width),
+                               static_cast<unsigned>(p / width), static_cast<unsigned long long>(s),
+                               static_cast<unsigned long long>(d), value[2]);
+            }
+        }
+    }
+    const uint64_t previousCovered = sceneAlphaCovered[layer - 1];
+    if (control)
+    {
+        const auto& base = sceneAlphaTieBaseline[layer];
+        const bool positive = strcmp(kind, "positive") == 0;
+        // Mutated-term controls: every baseline tie must become distinct. Positive control: reproduce the baseline.
+        const bool counts_ok = base.valid && base.tiePixels == tiePixels &&
+            (positive ? (same == base.same && distinct == base.distinct)
+                      : (same == 0 && distinct == base.same + base.distinct && distinct != 0));
+        const bool pass = counts_ok && captureHash != 0 && passHash == captureHash;
+        logger().write("event=scene_alpha_tie_control layer=%u kind=%s baseline_same_primitive=%llu "
+                       "baseline_distinct_primitive=%llu baseline_tie_pixels=%llu control_distinct=%llu control_same=%llu "
+                       "control_tie_pixels=%llu capture_hash=%016llx control_hash=%016llx status=%s",
+                       layer, kind, static_cast<unsigned long long>(base.same),
+                       static_cast<unsigned long long>(base.distinct), static_cast<unsigned long long>(base.tiePixels),
+                       static_cast<unsigned long long>(distinct), static_cast<unsigned long long>(same),
+                       static_cast<unsigned long long>(tiePixels), static_cast<unsigned long long>(captureHash),
+                       static_cast<unsigned long long>(passHash), pass ? "pass" : "error");
+        return pass;
+    }
+    sceneAlphaTieBaseline[layer] = { same, distinct, tiePixels, true };
+    logger().write("event=scene_alpha_tie_result layer=%u ties=%llu same_primitive=%llu distinct_primitive=%llu "
+                   "tie_pixels=%llu distinct_pixels=%llu prev_covered=%llu pixels=%llu status=pass",
+                   layer, static_cast<unsigned long long>(ties), static_cast<unsigned long long>(same),
+                   static_cast<unsigned long long>(distinct), static_cast<unsigned long long>(tiePixels),
+                   static_cast<unsigned long long>(distinctPixels), static_cast<unsigned long long>(previousCovered),
+                   static_cast<unsigned long long>(count));
+    return true;
+}
+
+// Measures what the 8-layer limit hides: fragments strictly deeper than the 8th layer's D24 depth.
+// R = deeper fragments, G = deeper fragments with opacity >= 0.5.
+bool capture_scene_alpha_limit(nvrhi::IDevice* device, nvrhi::ITexture* counts, unsigned width, unsigned height,
+                               unsigned layers)
+{
+    auto fail = [layers](const char* stage) {
+        logger().write("event=scene_alpha_limit_result layers=%u status=error stage=%s", layers, stage);
+        return false;
+    };
+    const size_t count = static_cast<size_t>(width) * height;
+    if (!device || !counts)
+        return fail("arguments");
+    auto* context = static_cast<ID3D11DeviceContext*>(device->getNativeObject(nvrhi::ObjectTypes::D3D11_DeviceContext));
+    ColorStats stats;
+    std::vector<uint8_t> pixels;
+    if (!sample_color(context, native(counts), width, height, 0, 0, "scene_alpha_limit", stats, &pixels, false) ||
+        stats.nonfinite != 0 || pixels.size() != count * 16)
+        return fail("readback");
+    uint64_t remainingPixels = 0, extraFragments = 0, remainingHalfPixels = 0, extraHalfFragments = 0;
+    for (size_t p = 0; p < count; ++p)
+    {
+        float value[4] {};
+        memcpy(value, &pixels[p * 16], sizeof(value));
+        if (value[0] < 0.f || value[1] < 0.f || value[0] != std::floor(value[0]) ||
+            value[1] != std::floor(value[1]) || value[1] > value[0])
+            return fail("count_value");
+        const uint64_t all = static_cast<uint64_t>(value[0]), half = static_cast<uint64_t>(value[1]);
+        if (all == 0)
+            continue;
+        ++remainingPixels;
+        extraFragments += all;
+        if (half != 0) { ++remainingHalfPixels; extraHalfFragments += half; }
+        {
+            logger().write("event=scene_alpha_limit_pixel x=%u y=%u extra_fragments=%llu extra_opacity_ge_half=%llu",
+                           static_cast<unsigned>(p % width), static_cast<unsigned>(p / width),
+                           static_cast<unsigned long long>(all), static_cast<unsigned long long>(half));
+        }
+    }
+    logger().write("event=scene_alpha_limit_result layers=%u status=pass remaining_after_limit=%llu extra_fragments=%llu "
+                   "remaining_opacity_ge_half=%llu extra_opacity_ge_half=%llu pixels=%llu",
+                   layers, static_cast<unsigned long long>(remainingPixels), static_cast<unsigned long long>(extraFragments),
+                   static_cast<unsigned long long>(remainingHalfPixels), static_cast<unsigned long long>(extraHalfFragments),
+                   static_cast<unsigned long long>(count));
+    return true;
 }
 
 void capture_scene_no_alpha_coverage(nvrhi::IDevice* device, nvrhi::ITexture* depth, unsigned width, unsigned height)
@@ -5127,6 +5332,318 @@ void finish_taa_influence_test(nvrhi::IDevice* device)
                    valid ? "pass" : "error");
 }
 
+void log_dlss_eval_contract(const DlssEvalContract& contract, const donut::engine::IView* view)
+{
+    auto& log = logger();
+    if (!log.sampled)
+        return;
+    // Row-vector convention (point * matrix), as log_jitter_projection uses it. For a perspective matrix
+    // ndc_z = (z * m22 + m32) / (z * m23 + m33); the planes below are where ndc_z reaches 0 and 1.
+    float m00 = 0.f, m11 = 0.f, m22 = 0.f, m23 = 0.f, m32 = 0.f, m33 = 0.f;
+    bool viewValid = view != nullptr;
+    if (viewValid)
+    {
+        const auto projection = view->GetProjectionMatrix(false);
+        m00 = projection[0][0]; m11 = projection[1][1]; m22 = projection[2][2];
+        m23 = projection[2][3]; m32 = projection[3][2]; m33 = projection[3][3];
+    }
+    const bool perspective = viewValid && std::abs(m23 - 1.f) < 1e-6f && std::abs(m33) < 1e-6f &&
+                             std::isfinite(m00) && std::isfinite(m11) && m00 > 0.f && m11 > 0.f;
+    const float radiansToDegrees = 57.29577951308232f;
+    const float fovY = perspective ? 2.f * std::atan(1.f / m11) * radiansToDegrees : 0.f;
+    const float fovX = perspective ? 2.f * std::atan(1.f / m00) * radiansToDegrees : 0.f;
+    const float aspect = perspective ? m11 / m00 : 0.f;
+    // z where ndc_z == 0 and == 1; INFINITY when the matrix has no finite plane there (infinite or reversed-Z far plane).
+    const float planeNdc0 = (perspective && m22 != 0.f) ? -m32 / m22 : INFINITY;
+    const float planeNdc1 = (perspective && (1.f - m22) != 0.f) ? m32 / (1.f - m22) : INFINITY;
+    const bool scalarsFinite = std::isfinite(contract.preExposure) && std::isfinite(contract.exposureScale) &&
+                               std::isfinite(contract.frameTimeDeltaMs) && std::isfinite(contract.jitter[0]) &&
+                               std::isfinite(contract.jitter[1]) && std::isfinite(contract.motionScale[0]) &&
+                               std::isfinite(contract.motionScale[1]);
+    const bool valid = perspective && scalarsFinite && fovY > 1.f && fovY < 179.f && fovX > 1.f && fovX < 179.f &&
+                       contract.renderWidth > 0 && contract.renderHeight > 0;
+    log.write("event=ngx_dx11_eval_contract render=%ux%u color_base=%u,%u depth_base=%u,%u mv_base=%u,%u "
+              "translucency_base=%u,%u bias_color_base=%u,%u output_base=%u,%u jitter=%.6f,%.6f motion_scale=%.6f,%.6f "
+              "reset=%d pre_exposure=%.6f exposure_scale=%.6f frame_time_delta_ms=%.6f indicator_invert=%d,%d "
+              "tonemapper=%d transparency_mask=%p reactive_mask=%p particle_mask=%p animated_texture_mask=%p "
+              "motion_vectors_3d=%p depth_high_res=%p position_view_space=%p hit_distance=%p mv_reflections=%p "
+              "proj_m00=%.6f proj_m11=%.6f proj_m22=%.8f proj_m23=%.6f proj_m32=%.8f proj_m33=%.6f "
+              "projection=%s fov_y_deg=%.4f fov_x_deg=%.4f aspect=%.6f plane_ndc0=%.6f plane_ndc1=%.6f status=%s",
+              contract.renderWidth, contract.renderHeight, contract.colorBase[0], contract.colorBase[1],
+              contract.depthBase[0], contract.depthBase[1], contract.motionBase[0], contract.motionBase[1],
+              contract.translucencyBase[0], contract.translucencyBase[1], contract.biasColorBase[0], contract.biasColorBase[1],
+              contract.outputBase[0], contract.outputBase[1], contract.jitter[0], contract.jitter[1],
+              contract.motionScale[0], contract.motionScale[1], contract.reset, contract.preExposure, contract.exposureScale,
+              contract.frameTimeDeltaMs, contract.indicatorInvertX, contract.indicatorInvertY, contract.toneMapperType,
+              contract.transparencyMask, contract.biasCurrentColorMask, contract.particleMask, contract.animatedTextureMask,
+              contract.motionVectors3D, contract.depthHighRes, contract.positionViewSpace, contract.rayTracingHitDistance,
+              contract.motionVectorsReflections, m00, m11, m22, m23, m32, m33, perspective ? "perspective" : "other",
+              fovY, fovX, aspect, planeNdc0, planeNdc1, valid ? "pass" : "error");
+}
+
+namespace
+{
+    // Motion-vector sanity classification (idea from GITC-Uplift's motion pass: non-finite -> no motion, clamp at
+    // +/-2 canvases; here the same limits are only counted, never applied). Original code.
+    struct MvSanityCounts
+    {
+        uint64_t pixels = 0, nonfinite = 0, outOfRange = 0;
+        float maxAbs = 0.f;
+    };
+
+    // xy holds interleaved (x, y) raw vectors. A vector is non-finite when either raw component is; otherwise it is scaled
+    // (DLSS MV scale) and counted out of range when a scaled component exceeds twice the render size in pixels.
+    void classify_motion(const float* xy, size_t pixels, float scaleX, float scaleY, float renderWidth, float renderHeight,
+                         MvSanityCounts& counts)
+    {
+        const float limitX = 2.f * renderWidth, limitY = 2.f * renderHeight;
+        for (size_t i = 0; i < pixels; ++i)
+        {
+            const float x = xy[2 * i], y = xy[2 * i + 1];
+            ++counts.pixels;
+            if (!std::isfinite(x) || !std::isfinite(y))
+            {
+                ++counts.nonfinite;
+                continue;
+            }
+            const float sx = x * scaleX, sy = y * scaleY;
+            const float magnitude = (std::max)(std::abs(sx), std::abs(sy));
+            if (!std::isfinite(magnitude))
+            {
+                ++counts.outOfRange;
+                continue;
+            }
+            counts.maxAbs = (std::max)(counts.maxAbs, magnitude);
+            if (std::abs(sx) > limitX || std::abs(sy) > limitY)
+                ++counts.outOfRange;
+        }
+    }
+
+    void log_mv_sanity_selftest_once()
+    {
+        static bool done = false;
+        if (done)
+            return;
+        done = true;
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        // 9 pixels: 3 non-finite (NaN, +Inf, -Inf), 2 out of range (65504, -5000 > 2*1920), 4 normal (3840 is exactly the limit).
+        const float values[] = { 1.f, -2.f, 0.f, 0.f, nan, 0.f, 0.f, inf, -inf, 5.f, 65504.f, 0.f, -5000.f, 3.f, 3840.f, 0.f, 100.f, -100.f };
+        MvSanityCounts counts;
+        classify_motion(values, 9, 1.f, 1.f, 1920.f, 1080.f, counts);
+        // Scale case: 2000 * 2 = 4000 > 3840 -> out of range only because the scale is applied.
+        const float scaled[] = { 2000.f, 0.f };
+        MvSanityCounts scaledCounts;
+        classify_motion(scaled, 1, 2.f, 1.f, 1920.f, 1080.f, scaledCounts);
+        const bool pass = counts.pixels == 9 && counts.nonfinite == 3 && counts.outOfRange == 2 && counts.maxAbs == 65504.f &&
+                          scaledCounts.nonfinite == 0 && scaledCounts.outOfRange == 1;
+        logger().write("event=mv_sanity_selftest pixels=9 nonfinite=%llu expected_nonfinite=3 out_of_range=%llu "
+                       "expected_out_of_range=2 scaled_out_of_range=%llu expected_scaled_out_of_range=1 status=%s",
+                       static_cast<unsigned long long>(counts.nonfinite), static_cast<unsigned long long>(counts.outOfRange),
+                       static_cast<unsigned long long>(scaledCounts.outOfRange), pass ? "pass" : "error");
+    }
+
+    bool same_float(double a, float b)
+    {
+        const float fa = static_cast<float>(a);
+        return fa == b || (std::isnan(fa) && std::isnan(b));
+    }
+}
+
+void log_ngx_param_readback(const NVSDK_NGX_Parameter* params, const DlssEvalContract& contract, ID3D11Resource* color,
+                            ID3D11Resource* output, ID3D11Resource* depth, ID3D11Resource* motion)
+{
+    auto& log = logger();
+    if (!log.sampled)
+        return;
+    using namespace ngx_param_reader;
+    // Model of what NGX_D3D11_EVALUATE_DLSS_EXT stores (nvsdk_ngx_helpers_d3d.h): MV scale, pre-exposure and exposure
+    // scale are substituted by 1.0 when the eval param is 0; everything else is stored verbatim.
+    const float expectedMvX = contract.motionScale[0] == 0.f ? 1.f : contract.motionScale[0];
+    const float expectedMvY = contract.motionScale[1] == 0.f ? 1.f : contract.motionScale[1];
+    const float expectedPre = contract.preExposure == 0.f ? 1.f : contract.preExposure;
+    const float expectedScale = contract.exposureScale == 0.f ? 1.f : contract.exposureScale;
+    unsigned mismatches = 0;
+    std::string keys;
+    auto note = [&](const char* name) { ++mismatches; if (!keys.empty()) keys += ','; keys += name; };
+    auto check_float = [&](const char* name, const char* key, float expected) {
+        const FloatRead r = read_float(params, key);
+        if (!r.found || !same_float(r.value, expected))
+            note(name);
+        return r;
+    };
+    auto check_uint = [&](const char* name, const char* key, unsigned long long expected) {
+        const UIntRead r = read_uint(params, key);
+        if (!r.found || r.value != expected)
+            note(name);
+        return r;
+    };
+    auto check_resource = [&](const char* name, const char* key, ID3D11Resource* expected) {
+        const ResourceRead r = read_resource(params, key);
+        if (!r.found || r.value != static_cast<void*>(expected))
+            note(name);
+        return r;
+    };
+    const FloatRead jx = check_float("jitter_x", NVSDK_NGX_Parameter_Jitter_Offset_X, contract.jitter[0]);
+    const FloatRead jy = check_float("jitter_y", NVSDK_NGX_Parameter_Jitter_Offset_Y, contract.jitter[1]);
+    const FloatRead mx = check_float("mv_scale_x", NVSDK_NGX_Parameter_MV_Scale_X, expectedMvX);
+    const FloatRead my = check_float("mv_scale_y", NVSDK_NGX_Parameter_MV_Scale_Y, expectedMvY);
+    const UIntRead reset = check_uint("reset", NVSDK_NGX_Parameter_Reset,
+                                      static_cast<unsigned long long>(static_cast<long long>(contract.reset)));
+    const FloatRead pre = check_float("pre_exposure", NVSDK_NGX_Parameter_DLSS_Pre_Exposure, expectedPre);
+    const FloatRead scale = check_float("exposure_scale", NVSDK_NGX_Parameter_DLSS_Exposure_Scale, expectedScale);
+    const UIntRead rw = check_uint("render_width", NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, contract.renderWidth);
+    const UIntRead rh = check_uint("render_height", NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, contract.renderHeight);
+    const ResourceRead rc = check_resource("color", NVSDK_NGX_Parameter_Color, color);
+    const ResourceRead ro = check_resource("output", NVSDK_NGX_Parameter_Output, output);
+    const ResourceRead rd = check_resource("depth", NVSDK_NGX_Parameter_Depth, depth);
+    const ResourceRead rm = check_resource("motion", NVSDK_NGX_Parameter_MotionVectors, motion);
+    // Negative control: a key nobody ever Set must read as not found through every reader.
+    const char* neverSet = "Optiscaler.Demo.NeverSet.Key";
+    const UIntRead cu = read_uint(params, neverSet);
+    const FloatRead cf = read_float(params, neverSet);
+    const ResourceRead cr = read_resource(params, neverSet);
+    const bool controlOk = !cu.found && !cf.found && !cr.found;
+    const char* control = controlOk ? "not_found" : (cu.found ? "found_uint" : (cf.found ? "found_float" : "found_resource"));
+    const bool pass = mismatches == 0 && controlOk;
+    log.write("event=ngx_param_readback jitter=%.6f,%.6f jitter_type=%s,%s mv_scale=%.6f,%.6f mv_scale_type=%s,%s "
+              "expected_mv_scale=%.6f,%.6f reset=%d reset_type=%s pre_exposure=%.6f pre_exposure_type=%s expected_pre_exposure=%.6f "
+              "exposure_scale=%.6f exposure_scale_type=%s expected_exposure_scale=%.6f render=%llux%llu render_type=%s,%s "
+              "color=%p output=%p depth=%p motion=%p resource_type=%s,%s,%s,%s mismatches=%u mismatch_keys=%s "
+              "missing_key_control=%s status=%s",
+              jx.value, jy.value, type_name(jx.type), type_name(jy.type), mx.value, my.value, type_name(mx.type),
+              type_name(my.type), expectedMvX, expectedMvY, static_cast<int>(static_cast<long long>(reset.value)),
+              type_name(reset.type), pre.value, type_name(pre.type), expectedPre, scale.value, type_name(scale.type),
+              expectedScale, rw.value, rh.value, type_name(rw.type), type_name(rh.type), rc.value, ro.value, rd.value,
+              rm.value, type_name(rc.type), type_name(ro.type), type_name(rd.type), type_name(rm.type), mismatches,
+              keys.empty() ? "none" : keys.c_str(), control, pass ? "pass" : "error");
+}
+
+static void log_mv_sanity_impl(ID3D11DeviceContext* context, ID3D11Resource* motion, unsigned width, unsigned height,
+                               unsigned offsetX, unsigned offsetY, float motionScaleX, float motionScaleY, const char* stageLabel)
+{
+    auto& log = logger();
+    if (!log.sampled)
+        return;
+    log_mv_sanity_selftest_once();
+    // The helper stores 1.0 for a 0 MV scale, so that is the scale DLSS actually applies.
+    const float scaleX = motionScaleX == 0.f ? 1.f : motionScaleX;
+    const float scaleY = motionScaleY == 0.f ? 1.f : motionScaleY;
+    auto fail = [&](const char* stage, unsigned format, unsigned hr) {
+        log.write("event=mv_sanity render=%ux%u offset=%u,%u format=%u stage=%s hr=0x%08X status=error",
+                  width, height, offsetX, offsetY, format, stage, hr);
+    };
+    ComPtr<ID3D11Texture2D> texture;
+    HRESULT hr = motion ? motion->QueryInterface(IID_PPV_ARGS(&texture)) : E_POINTER;
+    if (FAILED(hr) || !context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+    {
+        fail("resource_or_context", 0, static_cast<unsigned>(hr));
+        return;
+    }
+    D3D11_TEXTURE2D_DESC desc {};
+    texture->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_R16G16_FLOAT || desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1 ||
+        width == 0 || height == 0 || offsetX > desc.Width || width > desc.Width - offsetX ||
+        offsetY > desc.Height || height > desc.Height - offsetY)
+    {
+        fail("unsupported_desc", static_cast<unsigned>(desc.Format), 0);
+        return;
+    }
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> staging;
+    hr = device->CreateTexture2D(&desc, nullptr, &staging);
+    if (FAILED(hr))
+    {
+        fail("create_staging", static_cast<unsigned>(desc.Format), static_cast<unsigned>(hr));
+        return;
+    }
+    context->CopyResource(staging.Get(), texture.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped {};
+    hr = context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr))
+    {
+        fail("map", static_cast<unsigned>(desc.Format), static_cast<unsigned>(hr));
+        return;
+    }
+    std::vector<float> xy(static_cast<size_t>(width) * height * 2);
+    for (unsigned y = 0; y < height; ++y)
+    {
+        const auto* row = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y + offsetY) * mapped.RowPitch + offsetX * 4;
+        for (unsigned x = 0; x < width; ++x)
+        {
+            uint32_t bits;
+            memcpy(&bits, row + x * 4, sizeof(bits));
+            xy[(static_cast<size_t>(y) * width + x) * 2] = half_to_float(static_cast<uint16_t>(bits));
+            xy[(static_cast<size_t>(y) * width + x) * 2 + 1] = half_to_float(static_cast<uint16_t>(bits >> 16));
+        }
+    }
+    context->Unmap(staging.Get(), 0);
+    MvSanityCounts counts;
+    classify_motion(xy.data(), static_cast<size_t>(width) * height, scaleX, scaleY, static_cast<float>(width),
+                    static_cast<float>(height), counts);
+    if (stageLabel)
+    {
+        log.write("event=mv_sanity stage=%s render=%ux%u offset=%u,%u format=%u pixels=%llu scale=%.6f,%.6f nonfinite=%llu "
+                  "out_of_range=%llu max_abs=%.6f limit=%.1f,%.1f status=%s", stageLabel, width, height, offsetX, offsetY,
+                  static_cast<unsigned>(desc.Format), static_cast<unsigned long long>(counts.pixels), scaleX, scaleY,
+                  static_cast<unsigned long long>(counts.nonfinite), static_cast<unsigned long long>(counts.outOfRange),
+                  counts.maxAbs, 2.f * width, 2.f * height, counts.nonfinite == 0 && counts.outOfRange == 0 ? "pass" : "error");
+        return;
+    }
+    log.write("event=mv_sanity render=%ux%u offset=%u,%u format=%u pixels=%llu scale=%.6f,%.6f nonfinite=%llu "
+              "out_of_range=%llu max_abs=%.6f limit=%.1f,%.1f status=%s", width, height, offsetX, offsetY,
+              static_cast<unsigned>(desc.Format), static_cast<unsigned long long>(counts.pixels), scaleX, scaleY,
+              static_cast<unsigned long long>(counts.nonfinite), static_cast<unsigned long long>(counts.outOfRange),
+              counts.maxAbs, 2.f * width, 2.f * height, counts.nonfinite == 0 && counts.outOfRange == 0 ? "pass" : "error");
+}
+
+void log_mv_sanity(ID3D11DeviceContext* context, ID3D11Resource* motion, unsigned width, unsigned height,
+                   unsigned offsetX, unsigned offsetY, float motionScaleX, float motionScaleY)
+{
+    log_mv_sanity_impl(context, motion, width, height, offsetX, offsetY, motionScaleX, motionScaleY, nullptr);
+}
+
+void log_mv_sanity_stage(nvrhi::IDevice* device, nvrhi::ITexture* motion, unsigned width, unsigned height,
+                         unsigned offsetX, unsigned offsetY, const char* stage)
+{
+    if (!logger().sampled)
+        return;
+    ID3D11DeviceContext* context = device->getNativeObject(nvrhi::ObjectTypes::D3D11_DeviceContext);
+    log_mv_sanity_impl(context, native(motion), width, height, offsetX, offsetY, 1.f, 1.f, stage);
+}
+
+void track_dlss_jitter(unsigned width, unsigned height, float jitterX, float jitterY, bool reset)
+{
+    // Idea from GITC-Uplift's MotionJitterTracker: the jitter step between consecutive evaluates, in render-size units.
+    // State advances on every evaluate; only the logging is limited to sampled frames.
+    static bool havePrevious = false;
+    static float previousX = 0.f, previousY = 0.f;
+    static unsigned previousWidth = 0, previousHeight = 0;
+    const char* reason = "ok";
+    if (!havePrevious)
+        reason = "first";
+    else if (previousWidth != width || previousHeight != height)
+        reason = "size_change";
+    else if (reset)
+        reason = "reset";
+    const bool valid = reason[0] == 'o' && width != 0 && height != 0;
+    const float deltaX = valid ? (jitterX - previousX) / static_cast<float>(width) : 0.f;
+    const float deltaY = valid ? (jitterY - previousY) / static_cast<float>(height) : 0.f;
+    auto& log = logger();
+    if (log.sampled)
+        log.write("event=jitter_delta jitter=%.6f,%.6f prev_jitter=%.6f,%.6f render=%ux%u delta_norm=%.8f,%.8f valid=%u reason=%s",
+                  jitterX, jitterY, havePrevious ? previousX : 0.f, havePrevious ? previousY : 0.f, width, height,
+                  deltaX, deltaY, valid ? 1u : 0u, reason);
+    havePrevious = true;
+    previousX = jitterX; previousY = jitterY;
+    previousWidth = width; previousHeight = height;
+}
+
 void log_dlss_inputs(ID3D11DeviceContext* context, ID3D11Resource* color, ID3D11Resource* output, ID3D11Resource* depth,
                      ID3D11Resource* motion, ID3D11Resource* exposure, unsigned width, unsigned height,
                      unsigned offsetX, unsigned offsetY, float jitterX, float jitterY,
@@ -5707,6 +6224,281 @@ void log_dlss_result(unsigned result)
     auto& log = logger();
     if (log.sampled)
         log.write("event=ngx_dx11_evaluate_result result=0x%08X", result);
+}
+
+namespace
+{
+    // Synthetic HUD geometry in normalized target coordinates (origin top-left). The two rectangles are disjoint.
+    const donut::math::box2 kHudOpaqueBox(donut::math::float2(0.05f, 0.86f), donut::math::float2(0.35f, 0.94f));
+    const donut::math::box2 kHudTranslucentBox(donut::math::float2(0.40f, 0.78f), donut::math::float2(0.70f, 0.94f));
+    constexpr uint8_t kHudOpaqueColor[4] = { 200, 40, 40, 255 };
+    constexpr uint8_t kHudTranslucentColor[4] = { 40, 120, 220, 128 };
+
+    struct HudState
+    {
+        nvrhi::TextureHandle hudless, mask, opaqueColor, translucentColor, maskHalf;
+        nvrhi::FramebufferHandle maskFramebuffer;
+        nvrhi::BindingSetHandle opaqueSet, translucentSet, whiteSet, halfSet;
+        std::unordered_map<nvrhi::FramebufferInfo, nvrhi::GraphicsPipelineHandle> opaquePso, blendPso;
+        unsigned width = 0, height = 0;
+    };
+    HudState hudState;
+
+    // The backbuffer may be an sRGB format; constant textures use the same format so the stored bytes equal the HUD color.
+    nvrhi::TextureHandle make_hud_constant_texture(nvrhi::IDevice* device, nvrhi::ICommandList* commandList,
+                                                   nvrhi::Format format, const uint8_t (&rgba)[4], const char* name)
+    {
+        nvrhi::TextureDesc desc;
+        desc.width = 1; desc.height = 1;
+        desc.format = format;
+        desc.debugName = name;
+        desc.initialState = nvrhi::ResourceStates::SHADER_RESOURCE;
+        desc.keepInitialState = true;
+        nvrhi::TextureHandle texture = device->createTexture(desc);
+        commandList->writeTexture(texture, 0, 0, rgba, 4);
+        return texture;
+    }
+
+    void draw_hud_rect(nvrhi::ICommandList* commandList, donut::engine::CommonRenderPasses* passes,
+                       nvrhi::IFramebuffer* target, const nvrhi::Viewport& viewport, nvrhi::IGraphicsPipeline* pso,
+                       nvrhi::IBindingSet* source, const donut::math::box2& box)
+    {
+        nvrhi::GraphicsState state;
+        state.pipeline = pso;
+        state.framebuffer = target;
+        state.bindings = { source };
+        state.viewport.addViewport(viewport);
+        state.viewport.addScissorRect(nvrhi::Rect(viewport));
+        BlitConstants constants = {};
+        constants.sourceOrigin = donut::math::float2(0.f, 0.f);
+        constants.sourceSize = donut::math::float2(1.f, 1.f);
+        constants.targetOrigin = donut::math::float2(box.m_mins);
+        constants.targetSize = box.diagonal();
+        commandList->writeBuffer(passes->m_BlitCB, &constants, sizeof(constants));
+        commandList->setGraphicsState(state);
+        nvrhi::DrawArguments args;
+        args.instanceCount = 1;
+        args.vertexCount = 4;
+        commandList->draw(args);
+    }
+
+    nvrhi::IGraphicsPipeline* hud_pipeline(nvrhi::IDevice* device, donut::engine::CommonRenderPasses* passes,
+                                           std::unordered_map<nvrhi::FramebufferInfo, nvrhi::GraphicsPipelineHandle>& cache,
+                                           nvrhi::IFramebuffer* target, bool blend)
+    {
+        nvrhi::GraphicsPipelineHandle& pso = cache[target->GetFramebufferInfo()];
+        if (!pso)
+        {
+            nvrhi::GraphicsPipelineDesc desc;
+            desc.bindingLayouts = { passes->m_BlitBindingLayout };
+            desc.VS = passes->m_RectVS;
+            desc.PS = passes->m_BlitPS;
+            desc.primType = nvrhi::PrimitiveType::TRIANGLE_STRIP;
+            desc.renderState.rasterState.cullMode = nvrhi::RasterState::CULL_NONE;
+            desc.renderState.depthStencilState.depthEnable = false;
+            desc.renderState.depthStencilState.stencilEnable = false;
+            if (blend)
+            {
+                auto& blendState = desc.renderState.blendState;
+                blendState.blendEnable[0] = true;
+                blendState.srcBlend[0] = nvrhi::BlendState::BLEND_SRC_ALPHA;
+                blendState.destBlend[0] = nvrhi::BlendState::BLEND_INV_SRC_ALPHA;
+                blendState.blendOp[0] = nvrhi::BlendState::BLEND_OP_ADD;
+                blendState.srcBlendAlpha[0] = nvrhi::BlendState::BLEND_ZERO;
+                blendState.destBlendAlpha[0] = nvrhi::BlendState::BLEND_ONE;
+                blendState.blendOpAlpha[0] = nvrhi::BlendState::BLEND_OP_ADD;
+            }
+            pso = device->createGraphicsPipeline(desc, target);
+        }
+        return pso;
+    }
+
+    bool hud_diff_exceeds(const uint8_t* a, const uint8_t* b, int tolerance)
+    {
+        for (int c = 0; c < 3; ++c)
+            if (std::abs(static_cast<int>(a[c]) - static_cast<int>(b[c])) > tolerance)
+                return true;
+        return false;
+    }
+
+    float hud_srgb_decode(float v)
+    {
+        return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+    }
+
+    float hud_srgb_encode(float v)
+    {
+        return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
+    }
+
+    // Raw byte readback of an RGBA8 UNORM / UNORM_SRGB / TYPELESS texture (read_ldr only accepts plain UNORM).
+    // Whether the render target view is sRGB is taken from the nvrhi format by the caller, not from the native resource.
+    bool read_hud_rgba8(ID3D11DeviceContext* context, ID3D11Resource* resource, std::vector<uint8_t>& pixels,
+                        unsigned& width, unsigned& height)
+    {
+        ComPtr<ID3D11Texture2D> texture;
+        if (!context || !resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture))))
+            return false;
+        D3D11_TEXTURE2D_DESC desc {};
+        texture->GetDesc(&desc);
+        if (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+            desc.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS)
+            return false;
+        if (desc.MipLevels != 1 || desc.ArraySize != 1 ||
+            desc.SampleDesc.Count != 1)
+            return false;
+        width = desc.Width; height = desc.Height;
+        ComPtr<ID3D11Device> device;
+        context->GetDevice(&device);
+        desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ; desc.MiscFlags = 0;
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging)))
+            return false;
+        context->CopyResource(staging.Get(), texture.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped {};
+        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return false;
+        pixels.resize(static_cast<size_t>(width) * height * 4);
+        for (unsigned y = 0; y < height; ++y)
+            memcpy(pixels.data() + static_cast<size_t>(y) * width * 4,
+                   static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
+                   static_cast<size_t>(width) * 4);
+        context->Unmap(staging.Get(), 0);
+        return true;
+    }
+
+    void verify_diagnostic_hud(nvrhi::IDevice* device, nvrhi::ITexture* backBuffer)
+    {
+        auto& log = logger();
+        ID3D11DeviceContext* context = device->getNativeObject(nvrhi::ObjectTypes::D3D11_DeviceContext);
+        std::vector<uint8_t> finalPixels, hudlessPixels, maskPixels;
+        unsigned width = 0, height = 0, hudlessWidth = 0, hudlessHeight = 0, maskWidth = 0, maskHeight = 0;
+        const bool finalSrgb = backBuffer->GetDesc().format == nvrhi::Format::SRGBA8_UNORM;
+        if (!read_hud_rgba8(context, native(backBuffer), finalPixels, width, height) ||
+            !read_hud_rgba8(context, native(hudState.hudless), hudlessPixels, hudlessWidth, hudlessHeight) ||
+            !read_hud_rgba8(context, native(hudState.mask), maskPixels, maskWidth, maskHeight) ||
+            hudlessWidth != width || hudlessHeight != height || maskWidth != width || maskHeight != height)
+        {
+            log.write("event=hud_resources status=error stage=readback");
+            return;
+        }
+        // Blend rounding allowance for the 50%-alpha rectangle (8-bit UNORM, alpha 128/255).
+        constexpr int kOpaqueTolerance = 1, kTranslucentTolerance = 2;
+        uint64_t opaquePixels = 0, translucentPixels = 0, outsideMismatch = 0, opaqueMismatch = 0,
+                 translucentMismatch = 0, changedInHud = 0, maskInvalid = 0;
+        const float alpha = static_cast<float>(kHudTranslucentColor[3]) / 255.f;
+        for (size_t i = 0; i < finalPixels.size(); i += 4)
+        {
+            const uint8_t* f = &finalPixels[i];
+            const uint8_t* h = &hudlessPixels[i];
+            const uint8_t m = maskPixels[i];
+            if (m == 0)
+            {
+                if (hud_diff_exceeds(f, h, 0))
+                    ++outsideMismatch;
+            }
+            else if (m >= 250)
+            {
+                ++opaquePixels;
+                if (hud_diff_exceeds(f, kHudOpaqueColor, kOpaqueTolerance))
+                    ++opaqueMismatch;
+                if (hud_diff_exceeds(f, h, 0))
+                    ++changedInHud;
+            }
+            else if (m >= 120 && m <= 136)
+            {
+                ++translucentPixels;
+                uint8_t expected[3];
+                for (int c = 0; c < 3; ++c)
+                {
+                    // Blending happens in linear space when the render target view is sRGB.
+                    float background = h[c] / 255.f, color = kHudTranslucentColor[c] / 255.f;
+                    if (finalSrgb) { background = hud_srgb_decode(background); color = hud_srgb_decode(color); }
+                    float blended = background + (color - background) * alpha;
+                    if (finalSrgb) blended = hud_srgb_encode(blended);
+                    expected[c] = static_cast<uint8_t>((std::min)(255.f, (std::max)(0.f, blended * 255.f + 0.5f)));
+                }
+                if (hud_diff_exceeds(f, expected, kTranslucentTolerance))
+                    ++translucentMismatch;
+                if (hud_diff_exceeds(f, h, 0))
+                    ++changedInHud;
+            }
+            else
+                ++maskInvalid;
+        }
+        const uint64_t hudPixels = opaquePixels + translucentPixels;
+        const bool pass = hudPixels > 0 && opaquePixels > 0 && translucentPixels > 0 && outsideMismatch == 0 &&
+                          opaqueMismatch == 0 && translucentMismatch == 0 && maskInvalid == 0 && changedInHud > 0;
+        D3D11_TEXTURE2D_DESC hudlessDesc {}, maskDesc {};
+        ComPtr<ID3D11Texture2D> hudlessTexture, maskTexture;
+        native(hudState.hudless)->QueryInterface(IID_PPV_ARGS(&hudlessTexture));
+        native(hudState.mask)->QueryInterface(IID_PPV_ARGS(&maskTexture));
+        if (hudlessTexture) hudlessTexture->GetDesc(&hudlessDesc);
+        if (maskTexture) maskTexture->GetDesc(&maskDesc);
+        log.write("event=hud_resources frame=%llu hudless=%p hudless_format=%u mask=%p mask_format=%u size=%ux%u "
+                  "hud_pixels=%llu opaque_pixels=%llu translucent_pixels=%llu outside_mismatch=%llu opaque_mismatch=%llu "
+                  "translucent_mismatch=%llu translucent_tolerance=%d mask_invalid=%llu changed_in_hud=%llu status=%s",
+                  static_cast<unsigned long long>(log.frame), static_cast<void*>(native(hudState.hudless)),
+                  static_cast<unsigned>(hudlessDesc.Format), static_cast<void*>(native(hudState.mask)),
+                  static_cast<unsigned>(maskDesc.Format), width, height,
+                  static_cast<unsigned long long>(hudPixels), static_cast<unsigned long long>(opaquePixels),
+                  static_cast<unsigned long long>(translucentPixels), static_cast<unsigned long long>(outsideMismatch),
+                  static_cast<unsigned long long>(opaqueMismatch), static_cast<unsigned long long>(translucentMismatch),
+                  kTranslucentTolerance, static_cast<unsigned long long>(maskInvalid),
+                  static_cast<unsigned long long>(changedInHud), pass ? "pass" : "error");
+    }
+}
+
+void draw_diagnostic_hud(nvrhi::IDevice* device, nvrhi::ICommandList* commandList,
+                         donut::engine::CommonRenderPasses* passes, nvrhi::IFramebuffer* framebuffer,
+                         const nvrhi::Viewport& viewport)
+{
+    auto& log = logger();
+    nvrhi::ITexture* backBuffer = framebuffer->GetDesc().colorAttachments[0].texture;
+    const nvrhi::TextureDesc& backDesc = backBuffer->GetDesc();
+    auto& hud = hudState;
+    if (!hud.opaqueColor)
+    {
+        hud.opaqueColor = make_hud_constant_texture(device, commandList, backDesc.format, kHudOpaqueColor, "HudOpaqueColor");
+        hud.translucentColor = make_hud_constant_texture(device, commandList, backDesc.format, kHudTranslucentColor, "HudTranslucentColor");
+        hud.opaqueSet = passes->CreateBlitBindingSet(hud.opaqueColor, 0, 0);
+        hud.translucentSet = passes->CreateBlitBindingSet(hud.translucentColor, 0, 0);
+        hud.whiteSet = passes->CreateBlitBindingSet(passes->m_WhiteTexture, 0, 0);
+        hud.halfSet = passes->CreateBlitBindingSet(passes->m_GrayTexture, 0, 0);
+    }
+    if (!hud.hudless || hud.width != backDesc.width || hud.height != backDesc.height)
+    {
+        nvrhi::TextureDesc desc = backDesc;
+        desc.isRenderTarget = false;
+        desc.isUAV = false;
+        desc.debugName = "HudlessColor";
+        desc.initialState = nvrhi::ResourceStates::SHADER_RESOURCE;
+        desc.keepInitialState = true;
+        hud.hudless = device->createTexture(desc);
+        desc.isRenderTarget = true;
+        desc.format = nvrhi::Format::RGBA8_UNORM;
+        desc.debugName = "HudOpacityMask";
+        desc.initialState = nvrhi::ResourceStates::RENDER_TARGET;
+        hud.mask = device->createTexture(desc);
+        hud.maskFramebuffer = device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(hud.mask));
+        hud.width = backDesc.width;
+        hud.height = backDesc.height;
+    }
+    // 1. HUD-less copy: the backbuffer exactly as the final scene blit left it.
+    commandList->copyTexture(hud.hudless, nvrhi::TextureSlice(), backBuffer, nvrhi::TextureSlice());
+    // 2. HUD opacity mask: 0 outside the HUD, 1.0 in the opaque element, 0.5 in the translucent element.
+    commandList->clearTextureFloat(hud.mask, nvrhi::AllSubresources, nvrhi::Color(0.f));
+    nvrhi::IGraphicsPipeline* maskPso = hud_pipeline(device, passes, hudState.opaquePso, hud.maskFramebuffer, false);
+    draw_hud_rect(commandList, passes, hud.maskFramebuffer, viewport, maskPso, hud.whiteSet, kHudOpaqueBox);
+    draw_hud_rect(commandList, passes, hud.maskFramebuffer, viewport, maskPso, hud.halfSet, kHudTranslucentBox);
+    // 3. HUD into the backbuffer: opaque rectangle, then 50%-alpha rectangle.
+    draw_hud_rect(commandList, passes, framebuffer, viewport,
+                  hud_pipeline(device, passes, hudState.opaquePso, framebuffer, false), hud.opaqueSet, kHudOpaqueBox);
+    draw_hud_rect(commandList, passes, framebuffer, viewport,
+                  hud_pipeline(device, passes, hudState.blendPso, framebuffer, true), hud.translucentSet, kHudTranslucentBox);
+    if (log.frame >= 30 && log.frame <= 120 && log.frame % 30 == 0)
+        verify_diagnostic_hud(device, backBuffer);
 }
 }
 #endif

@@ -37,3 +37,5 @@ thumbs.db
 ehthumbs.db
 Desktop.ini
 .DS_Store
+# Local CMake build tree (unified-dx11-harness.ps1 builds here)
+build/

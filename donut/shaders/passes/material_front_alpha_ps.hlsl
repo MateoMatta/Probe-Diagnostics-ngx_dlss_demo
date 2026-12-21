@@ -39,3 +39,36 @@ AlphaObservation main_peel(in float4 position : SV_Position, in SceneVertex vert
         discard;
     return observation;
 }
+
+Texture2D<float4> t_PreviousMaterial : register(t5 DESCRIPTOR_SET_1);
+Texture2D<float4> t_PreviousPositionPrimitive : register(t6 DESCRIPTOR_SET_1);
+Texture2D<float4> t_PreviousDraw : register(t7 DESCRIPTOR_SET_1);
+
+// Diagnostic only: keeps fragments at exactly the previous layer's D24 depth (the ones main_peel discards).
+// Additive blend: R = same draw/primitive/material as the previous layer's captured fragment, G = a different one,
+// B = sum of the draw ids of the different ones.
+float4 main_tie(in float4 position : SV_Position, in SceneVertex vertex, in uint primitive : SV_PrimitiveID) : SV_Target0
+{
+    uint currentDepth = uint(round(saturate(position.z) * 16777215.0));
+    uint previousDepth = uint(round(t_PreviousDepth.Load(int3(position.xy, 0)) * 16777215.0));
+    if (currentDepth != previousDepth)
+        discard;
+    float4 previousMaterial = t_PreviousMaterial.Load(int3(position.xy, 0));
+    float4 previousPosition = t_PreviousPositionPrimitive.Load(int3(position.xy, 0));
+    float4 previousDraw = t_PreviousDraw.Load(int3(position.xy, 0));
+    bool same = previousMaterial.x == float(g_Material.materialID) &&
+                previousPosition.w == float(primitive) && previousDraw.x == float(g_AlphaDrawId);
+    return same ? float4(1, 0, 0, 0) : float4(0, 1, float(g_AlphaDrawId), 0);
+}
+
+// Diagnostic only: counts fragments strictly deeper than the previous (8th) layer.
+// Additive blend: R = deeper fragments, G = deeper fragments with opacity >= 0.5.
+float4 main_deeper(in float4 position : SV_Position, in SceneVertex vertex, in uint primitive : SV_PrimitiveID) : SV_Target0
+{
+    uint currentDepth = uint(round(saturate(position.z) * 16777215.0));
+    uint previousDepth = uint(round(t_PreviousDepth.Load(int3(position.xy, 0)) * 16777215.0));
+    if (currentDepth <= previousDepth)
+        discard;
+    SurfaceParams surface = EvaluateSceneMaterial(vertex);
+    return float4(1, surface.opacity >= 0.5 ? 1 : 0, 0, 0);
+}

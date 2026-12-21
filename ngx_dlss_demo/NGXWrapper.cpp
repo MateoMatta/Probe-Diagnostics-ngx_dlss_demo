@@ -680,11 +680,47 @@ void NGXWrapper::EvaluateSuperSampling(nvrhi::ICommandList* commandList,
                     renderingOffset.X, renderingOffset.Y, D3D11DlssEvalParams.InJitterOffsetX,
                     D3D11DlssEvalParams.InJitterOffsetY, mVScale.x, mVScale.y,
                     Reset != 0);
+                temporal_diagnostics::track_dlss_jitter(renderingSize.Width, renderingSize.Height, D3D11DlssEvalParams.InJitterOffsetX,
+                    D3D11DlssEvalParams.InJitterOffsetY, Reset != 0);
+                temporal_diagnostics::log_mv_sanity(d3dcontext, motionVectorsResource, renderingSize.Width, renderingSize.Height,
+                    renderingOffset.X, renderingOffset.Y, mVScale.x, mVScale.y);
                 temporal_diagnostics::log_jitter_projection(d3dcontext, view, renderingSize.Width, renderingSize.Height,
                     D3D11DlssEvalParams.InJitterOffsetX, D3D11DlssEvalParams.InJitterOffsetY);
+                temporal_diagnostics::DlssEvalContract contract;
+                {
+                    const auto& p = D3D11DlssEvalParams;
+                    contract.renderWidth = p.InRenderSubrectDimensions.Width;
+                    contract.renderHeight = p.InRenderSubrectDimensions.Height;
+                    const NVSDK_NGX_Coordinates* bases[] = { &p.InColorSubrectBase, &p.InDepthSubrectBase, &p.InMVSubrectBase,
+                        &p.InTranslucencySubrectBase, &p.InBiasCurrentColorSubrectBase, &p.InOutputSubrectBase };
+                    unsigned* targets[] = { contract.colorBase, contract.depthBase, contract.motionBase,
+                        contract.translucencyBase, contract.biasColorBase, contract.outputBase };
+                    for (size_t i = 0; i < 6; ++i) { targets[i][0] = bases[i]->X; targets[i][1] = bases[i]->Y; }
+                    contract.jitter[0] = p.InJitterOffsetX; contract.jitter[1] = p.InJitterOffsetY;
+                    contract.motionScale[0] = p.InMVScaleX; contract.motionScale[1] = p.InMVScaleY;
+                    contract.reset = p.InReset;
+                    contract.preExposure = p.InPreExposure;
+                    contract.exposureScale = p.InExposureScale;
+                    contract.frameTimeDeltaMs = p.InFrameTimeDeltaInMsec;
+                    contract.indicatorInvertX = p.InIndicatorInvertXAxis;
+                    contract.indicatorInvertY = p.InIndicatorInvertYAxis;
+                    contract.toneMapperType = static_cast<int>(p.InToneMapperType);
+                    contract.transparencyMask = p.pInTransparencyMask;
+                    contract.biasCurrentColorMask = p.pInBiasCurrentColorMask;
+                    contract.particleMask = p.pInIsParticleMask;
+                    contract.animatedTextureMask = p.pInAnimatedTextureMask;
+                    contract.motionVectors3D = p.pInMotionVectors3D;
+                    contract.depthHighRes = p.pInDepthHighRes;
+                    contract.positionViewSpace = p.pInPositionViewSpace;
+                    contract.rayTracingHitDistance = p.pInRayTracingHitDistance;
+                    contract.motionVectorsReflections = p.pInMotionVectorsReflections;
+                    temporal_diagnostics::log_dlss_eval_contract(contract, view);
+                }
                 const bool outputTest = temporal_diagnostics::prepare_dlss_output_test(d3dcontext, resolvedColorResource);
                 Result = NGX_D3D11_EVALUATE_DLSS_EXT(d3dcontext, m_dlssFeature, m_ngxParameters, &D3D11DlssEvalParams);
                 temporal_diagnostics::log_dlss_result(static_cast<unsigned>(Result));
+                temporal_diagnostics::log_ngx_param_readback(m_ngxParameters, contract, unresolvedColorResource, resolvedColorResource,
+                    depthResource, motionVectorsResource);
                 temporal_diagnostics::verify_dlss_gpu_pipeline(d3dcontext, resolvedColorResource, !NVSDK_NGX_FAILED(Result));
                 temporal_diagnostics::verify_dlss_resize_gpu(d3dcontext, resolvedColorResource, !NVSDK_NGX_FAILED(Result));
                 if (outputTest)

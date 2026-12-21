@@ -16,7 +16,7 @@ By extending NVIDIA's original sample app and pairing it with custom diagnostic 
 
 3. Inspect DirectX 11 compute shader descriptor bindings (SRV/UAV/Samplers/CBVs) and evaluate immediate context completion timing.
 
-4. Execute automated, reproducible diagnostic test suites via PowerShell harnesses (`dx11-diagnostic-harness.ps1`).
+4. Execute automated, reproducible diagnostic test suites via PowerShell harnesses (`dx11-diagnostic-harness-V2.ps1`; V1 archived in `archive/`).
 
 ## Third-Party Licenses & Disclaimer
 
@@ -25,6 +25,12 @@ This project builds upon public sample code and open-source libraries:
 * **NVIDIA RTX SDK / NGX DLSS Sample:** Copyright (c) NVIDIA Corporation. Governed by the NVIDIA RTX SDKs License (see `LICENSE.txt`).
 
 * **ReShade API & SDK:** Copyright (c) 2014, Patrick Mours / Crosire. Governed by the BSD 3-Clause License (included in `LICENSE.txt`).
+
+* **GITC-Uplift** ([ghostinthecamera/GITC-Uplift](https://github.com/ghostinthecamera/GITC-Uplift)): Copyright (c) 2026 Hussain Abdullah, MIT License (full text in `LICENSE.txt`). Three diagnostics in this fork are *inspired by* its ideas, with original code written for this project: tolerant `NVSDK_NGX_Parameter` readback with type fallbacks (`ngx_dlss_demo/NgxParamReader.h`, `event=ngx_param_readback`), motion-vector sanity limits (non-finite values and a ±2-canvas range, `event=mv_sanity`) and a reset-aware jitter-delta tracker (`event=jitter_delta`). No GITC-Uplift source file is copied or redistributed.
+
+* **iMMERSE / MartysMods Launchpad** ([martymcmodding/iMMERSE](https://github.com/martymcmodding/iMMERSE)): Copyright (c) Pascal Gilcher, all rights reserved (proprietary license, no redistribution). Consulted only as a conceptual reference for how a ReShade effect derives optical-flow motion vectors and normals from the depth buffer. **No iMMERSE code, shader or asset is copied, modified or redistributed by this repository.**
+
+These references are used for non-commercial research and interoperability analysis only. This notice is not legal advice; the respective licenses govern.
 
 All third-party trademarks, SDKs, and libraries remain the exclusive property of their respective legal owners.
 
@@ -73,13 +79,13 @@ To run the pre-built binaries directly:
 
 ## Diagnostic Suite & Harness Usage
 
-This repository includes a PowerShell automation harness: `dx11-diagnostic-harness.ps1`.
+This repository includes a PowerShell automation harness: `dx11-diagnostic-harness-V2.ps1` (V1 is kept unchanged for reference in `archive/dx11-diagnostic-harness-V1.ps1`). V2 keeps every V1 assertion and adds `-ContinueOnError`, `-FastExit`, `-ShaderPath`, ReShade.log archiving and new cases.
 
 ### Harness Execution Example:
 
 ```powershell
 $demo = (Get-Location).Path
-.\dx11-diagnostic-harness.ps1 `
+.\dx11-diagnostic-harness-V2.ps1 `
     -Executable (Join-Path $demo 'bin\ngx_dlss_demo\ngx_dlss_demo_diagnostics.exe') `
     -MediaPath (Join-Path $demo 'media') `
     -OutputPath (Join-Path $demo 'diagnostic-results\run-001')
