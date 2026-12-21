@@ -75,6 +75,11 @@
                 if ($observeLines.Count -eq 0) { throw "$($case.Name): add-on logged 0 addon_ngx_evaluate events (OPTISCALER_ADDON_NGX_OBSERVE unset or hook not installed)" }
                 $hookLines = @($addon | Where-Object { $_ -match '\bevent=addon_ngx_hook status=installed module=\S*nvngx\.dll symbol=NVSDK_NGX_D3D11_EvaluateFeature\b' })
                 if ($hookLines.Count -ne 1) { throw "$($case.Name): expected exactly one addon_ngx_hook status=installed line, saw $($hookLines.Count)" }
+                $sumLines = @($addon | Where-Object { $_ -match '\bevent=addon_ngx_observe_summary evaluates=(\d+) missing=(\d+) hook_installed=1\b' })
+                if ($sumLines.Count -ne 1) { throw "$($case.Name): expected exactly one addon_ngx_observe_summary with hook_installed=1, saw $($sumLines.Count)" }
+                [void]($sumLines[0] -match 'evaluates=(\d+) missing=(\d+)')
+                if ([int]$Matches[2] -ne 0) { throw "$($case.Name): add-on reported $($Matches[2]) evaluates with a missing resource pointer" }
+                if ([int]$Matches[1] -ne $observeLines.Count) { throw "$($case.Name): add-on summary evaluates=$($Matches[1]) != $($observeLines.Count) addon_ngx_evaluate lines" }
                 $addonEvals = @{}
                 $expectedOrdinal = 1
                 foreach ($line in $observeLines) {
