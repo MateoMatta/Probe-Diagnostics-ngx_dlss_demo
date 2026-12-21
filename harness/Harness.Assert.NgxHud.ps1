@@ -111,6 +111,8 @@
                 Write-Output "ADDON_NGX_OBSERVE case=$($case.Name) demo_sampled=$($contracts.Count) addon_total=$($observeLines.Count) paired=$paired pointers_equal=4/4 hook=$($hookLines[0] -replace '^.*module=(\S+) symbol=(\S+) .*$','$1!$2')"
             }
             elseif ($observeLines.Count -ne 0) { throw "$($case.Name): add-on logged $($observeLines.Count) addon_ngx_evaluate events with OPTISCALER_ADDON_NGX_OBSERVE unset" }
+            $addonE18b = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=(addon_ngx_params|addon_mv_sanity|addon_depth_sanity|addon_readback_mode|addon_ngx_readback|addon_ngx_readback_summary)\b' }) }
+            if ($case.Name -ne 'ngx-observe' -and $addonE18b.Count -ne 0) { throw "$($case.Name): add-on logged $($addonE18b.Count) E1.8b events (addon_ngx_params / *_sanity / readback) with the observer env vars unset" }
 
             $mvLines = @($trace | Where-Object { $_ -match '\bevent=mv_sanity (?!stage=)' })   # E1.3: stage=pre_clear/post_render_mv lines are checked by Assert-Frame1Mv
             $mvFrames = @{}; $mvMax = 0.0
@@ -130,6 +132,118 @@
             $mvSelftestsPass = @($mvSelftests | Where-Object { $_ -match '\bevent=mv_sanity_selftest pixels=9 nonfinite=3 expected_nonfinite=3 out_of_range=2 expected_out_of_range=2 scaled_out_of_range=1 expected_scaled_out_of_range=1 status=pass$' })
             if ($mvSelftests.Count -ne 1 -or $mvSelftestsPass.Count -ne 1) { throw "$($case.Name): expected exactly one passing mv_sanity_selftest, saw $($mvSelftests.Count) ($($mvSelftestsPass.Count) passing)" }
             Write-Output "MV_SANITY case=$($case.Name) frames=$($mvLines.Count) nonfinite=0 out_of_range=0 max_abs=$($mvMax.ToString('0.######', $invariant)) selftest=pass"
+
+            # E1.8b: add-on parameter VALUES (addon_ngx_params) and declared test-mode readback (addon_mv_sanity / addon_depth_sanity)
+            # against the demo. Matching rule (from the real logs): the add-on `frame` is the ordinal of the evaluate (= the demo `frame=`
+            # on every sampled frame, checked contiguous in E1.8a); every demo-sampled frame must have exactly one addon_ngx_params and the
+            # add-on sanity events; numbers equal the demo ngx_dx11_eval_contract exactly (ints, flags, and floats: both sides print a
+            # float32 with %.6f, so no tolerance), with the SDK-helper rule that a 0 MV scale / pre-exposure / exposure scale is stored
+            # as 1.0 (same model as the demo's ngx_param_readback). addon_mv_sanity must equal the demo mv_sanity field by field.
+            # addon_depth_sanity has no demo counterpart (the demo prints no depth statistics): its size/format/offset are checked
+            # against the demo resource_contract role=depth and its statistics for self-consistency only.
+            if ($case.Name -eq 'ngx-observe') {
+                $demoNum = { param($t) [double]::Parse($t, $invariant) }
+                $contractRaw = @{}
+                foreach ($line in @($trace | Where-Object { $_ -match '\bevent=ngx_dx11_eval_contract\b' })) { [void]($line -match '\bframe=(\d+) event='); $contractRaw[$Matches[1]] = $line }
+                $resContracts = @{}
+                foreach ($line in @($trace | Where-Object { $_ -match '\bevent=resource_contract path=dlss role=(color|depth|motion|output) ' })) {
+                    if ($line -notmatch '\bframe=(\d+) event=resource_contract path=dlss role=(\w+) .*\bsize=(\d+)x(\d+) format=(\d+) ') { throw "$($case.Name): malformed resource_contract: $line" }
+                    $resContracts["$($Matches[1])/$($Matches[2])"] = @($Matches[3], $Matches[4], $Matches[5])
+                }
+                $paramLines = @($addon | Where-Object { $_ -match '\bevent=addon_ngx_params\b' })
+                if ($paramLines.Count -ne $observeLines.Count) { throw "$($case.Name): $($paramLines.Count) addon_ngx_params for $($observeLines.Count) addon_ngx_evaluate" }
+                $addonParams = @{}
+                foreach ($line in $paramLines) {
+                    if ($line -notmatch '\bevent=addon_ngx_params frame=(\d+) render=(\d+)x(\d+) color_base=(\S+) depth_base=(\S+) mv_base=(\S+) output_base=(\S+) jitter=([-0-9.]+),([-0-9.]+) mv_scale=([-0-9.]+),([-0-9.]+) reset=(-?\d+) pre_exposure=([-0-9.]+) exposure_scale=([-0-9.]+) color_size=(\d+)x(\d+) color_format=(\d+) output_size=(\d+)x(\d+) output_format=(\d+) depth_size=(\d+)x(\d+) depth_format=(\d+) mv_size=(\d+)x(\d+) mv_format=(\d+) missing=(\S+) status=(\w+)$') {
+                        throw "$($case.Name): malformed addon_ngx_params (a core key may be missing): $line"
+                    }
+                    if ($addonParams.ContainsKey($Matches[1])) { throw "$($case.Name): duplicate addon_ngx_params on frame $($Matches[1])" }
+                    if ($Matches[28] -ne 'ok') { throw "$($case.Name): addon_ngx_params status=$($Matches[28]) missing=$($Matches[27]) on frame $($Matches[1])" }
+                    $addonParams[$Matches[1]] = @($Matches[0..28])
+                }
+                $valuesChecked = 0; $rolesChecked = 0; $basesChecked = 0; $missingSeen = @{}
+                foreach ($frameKey in $contracts.Keys) {
+                    if (-not $addonParams.ContainsKey($frameKey)) { throw "$($case.Name): demo evaluate on frame $frameKey has no addon_ngx_params" }
+                    $a = $addonParams[$frameKey]; $c = $contracts[$frameKey]
+                    if ($a[27] -ne 'none') { foreach ($k in $a[27].Split(',')) { $missingSeen[$k] = 1 + [int]$missingSeen[$k] } }
+                    if ($a[2] -ne $c[2] -or $a[3] -ne $c[3]) { throw "$($case.Name): frame ${frameKey}: add-on render $($a[2])x$($a[3]) != demo contract $($c[2])x$($c[3])" }
+                    $pairs = @(
+                        @('jitter_x', $a[8], $c[4]), @('jitter_y', $a[9], $c[5]),
+                        @('mv_scale_x', $a[10], $(if ((& $demoNum $c[6]) -eq 0) { '1' } else { $c[6] })), @('mv_scale_y', $a[11], $(if ((& $demoNum $c[7]) -eq 0) { '1' } else { $c[7] })),
+                        @('reset', $a[12], $c[8]),
+                        @('pre_exposure', $a[13], $(if ((& $demoNum $c[9]) -eq 0) { '1' } else { $c[9] })), @('exposure_scale', $a[14], $(if ((& $demoNum $c[10]) -eq 0) { '1' } else { $c[10] })))
+                    foreach ($p in $pairs) {
+                        if ((& $demoNum $p[1]) -ne (& $demoNum $p[2])) { throw "$($case.Name): frame ${frameKey}: add-on $($p[0])=$($p[1]) != demo contract $($p[2])" }
+                        ++$valuesChecked
+                    }
+                    [void]($contractRaw[$frameKey] -match '\bcolor_base=(\d+,\d+) depth_base=(\d+,\d+) mv_base=(\d+,\d+) .*\boutput_base=(\d+,\d+) ')
+                    $demoBases = @($Matches[1], $Matches[2], $Matches[3], $Matches[4])
+                    for ($i = 0; $i -lt 4; ++$i) {
+                        if ($a[4 + $i] -ne 'na,na') {
+                            if ($a[4 + $i] -ne $demoBases[$i]) { throw "$($case.Name): frame ${frameKey}: add-on subrect base #$i $($a[4 + $i]) != demo contract $($demoBases[$i])" }
+                            ++$basesChecked
+                        }
+                    }
+                    $roleMap = @(@('color', 15, 17), @('output', 18, 20), @('depth', 21, 23), @('motion', 24, 26))
+                    foreach ($r in $roleMap) {
+                        $rc = $resContracts["$frameKey/$($r[0])"]
+                        if ($null -eq $rc) { throw "$($case.Name): frame ${frameKey}: no demo resource_contract role=$($r[0])" }
+                        $addonRole = @($a[$r[1]], $a[$r[1] + 1], $a[$r[1] + 2])
+                        if ($addonRole[0] -ne $rc[0] -or $addonRole[1] -ne $rc[1] -or $addonRole[2] -ne $rc[2]) { throw "$($case.Name): frame ${frameKey}: add-on $($r[0]) size/format $($addonRole -join ',') != demo resource_contract $($rc -join ',')" }
+                        ++$rolesChecked
+                    }
+                }
+                Write-Output "ADDON_NGX_PARAMS case=$($case.Name) frames=$($contracts.Count) values_equal=$valuesChecked resource_descs_equal=$rolesChecked bases_equal=$basesChecked not_reported=$(if ($missingSeen.Count) { (@($missingSeen.Keys | Sort-Object) -join ',') } else { 'none' })"
+
+                # Declared readback: addon_mv_sanity == demo mv_sanity on matching frames; depth self-consistency + demo resource_contract.
+                $addonMv = @{}; $addonDepth = @{}
+                foreach ($line in @($addon | Where-Object { $_ -match '\bevent=addon_mv_sanity\b' })) {
+                    if ($line -notmatch '\bevent=addon_mv_sanity frame=(\d+) (render=.* status=pass)$') { throw "$($case.Name): addon_mv_sanity failed or malformed: $line" }
+                    if ($addonMv.ContainsKey($Matches[1])) { throw "$($case.Name): duplicate addon_mv_sanity on frame $($Matches[1])" }
+                    $addonMv[$Matches[1]] = $Matches[2]
+                }
+                foreach ($line in @($addon | Where-Object { $_ -match '\bevent=addon_depth_sanity\b' })) {
+                    if ($line -notmatch '\bevent=addon_depth_sanity frame=(\d+) render=(\d+)x(\d+) offset=(\d+,\d+) format=(\d+) pixels=(\d+) nonfinite=0 out_of_range=0 min=([-0-9.]+) max=([-0-9.]+) mean=([-0-9.]+) limit=0\.0,1\.0 status=pass$') { throw "$($case.Name): addon_depth_sanity failed or malformed: $line" }
+                    if ($addonDepth.ContainsKey($Matches[1])) { throw "$($case.Name): duplicate addon_depth_sanity on frame $($Matches[1])" }
+                    $addonDepth[$Matches[1]] = @($Matches[0..9])
+                }
+                if ($addonMv.Count -eq 0) { throw "$($case.Name): add-on logged 0 addon_mv_sanity events (OPTISCALER_ADDON_NGX_READBACK unset or readback failed)" }
+                if ($addonDepth.Count -eq 0) { throw "$($case.Name): add-on logged 0 addon_depth_sanity events (OPTISCALER_ADDON_NGX_READBACK unset or readback failed)" }
+                if ($addonMv.Count -ne $addonDepth.Count) { throw "$($case.Name): $($addonMv.Count) addon_mv_sanity vs $($addonDepth.Count) addon_depth_sanity" }
+                $expectedFrames = @{}
+                foreach ($o in 1..$observeLines.Count) { if ($o -le 5 -or $o % 120 -eq 0) { $expectedFrames[[string]$o] = $true } }
+                foreach ($f in $expectedFrames.Keys) { if (-not $addonMv.ContainsKey($f) -or -not $addonDepth.ContainsKey($f)) { throw "$($case.Name): add-on declared readback rule requires frame $f but addon_mv_sanity/addon_depth_sanity is missing" } }
+                if ($addonMv.Count -ne $expectedFrames.Count) { throw "$($case.Name): $($addonMv.Count) add-on readback frames, rule expects $($expectedFrames.Count)" }
+                $rbSum = @($addon | Where-Object { $_ -match '\bevent=addon_ngx_readback_summary sampled_frames=(\d+) params_partial=0$' })
+                if ($rbSum.Count -ne 1) { throw "$($case.Name): expected exactly one addon_ngx_readback_summary with params_partial=0, saw $($rbSum.Count)" }
+                [void]($rbSum[0] -match 'sampled_frames=(\d+)')
+                if ([int]$Matches[1] -ne $addonMv.Count) { throw "$($case.Name): readback summary sampled_frames=$($Matches[1]) != $($addonMv.Count) addon_mv_sanity lines" }
+                $mvEqual = 0; $depthChecked = 0; $depthMaxSeen = 0.0; $addonMvMax = 0.0
+                foreach ($line in $mvLines) {
+                    [void]($line -match '\bframe=(\d+) event=mv_sanity (render=.*)$')
+                    $frameKey = $Matches[1]; $demoFields = $Matches[2]
+                    if (-not $addonMv.ContainsKey($frameKey)) { throw "$($case.Name): demo mv_sanity on frame $frameKey has no addon_mv_sanity" }
+                    if ($addonMv[$frameKey] -ne $demoFields) { throw "$($case.Name): frame ${frameKey}: addon_mv_sanity differs from demo mv_sanity: addon [$($addonMv[$frameKey])] demo [$demoFields]" }
+                    [void]($demoFields -match '\bmax_abs=([-0-9.]+)'); $addonMvMax = [math]::Max($addonMvMax, (& $demoNum $Matches[1]))
+                    ++$mvEqual
+                }
+                foreach ($frameKey in $contracts.Keys) {
+                    if (-not $addonDepth.ContainsKey($frameKey)) { throw "$($case.Name): demo evaluate on frame $frameKey has no addon_depth_sanity" }
+                    $d = $addonDepth[$frameKey]; $a = $addonParams[$frameKey]; $c = $contracts[$frameKey]
+                    $rc = $resContracts["$frameKey/depth"]
+                    if ($d[2] -ne $c[2] -or $d[3] -ne $c[3]) { throw "$($case.Name): frame ${frameKey}: addon_depth_sanity render $($d[2])x$($d[3]) != demo contract $($c[2])x$($c[3])" }
+                    if ($d[5] -ne $rc[2]) { throw "$($case.Name): frame ${frameKey}: addon_depth_sanity format $($d[5]) != demo resource_contract depth format $($rc[2])" }
+                    if ($d[4] -ne $a[5]) { if ($a[5] -ne 'na,na') { throw "$($case.Name): frame ${frameKey}: addon_depth_sanity offset $($d[4]) != addon depth_base $($a[5])" } }
+                    if ([int64]$d[6] -ne ([int64]$d[2] * [int64]$d[3])) { throw "$($case.Name): frame ${frameKey}: addon_depth_sanity pixels $($d[6]) != render area" }
+                    $dmin = & $demoNum $d[7]; $dmax = & $demoNum $d[8]; $dmean = & $demoNum $d[9]
+                    if ($dmin -lt 0 -or $dmax -gt 1 -or $dmin -gt $dmax -or $dmean -lt $dmin -or $dmean -gt $dmax) { throw "$($case.Name): frame ${frameKey}: addon_depth_sanity statistics inconsistent (min=$($d[7]) max=$($d[8]) mean=$($d[9]))" }
+                    $depthMaxSeen = [math]::Max($depthMaxSeen, $dmax)
+                    ++$depthChecked
+                }
+                if ($depthMaxSeen -le 0) { throw "$($case.Name): addon_depth_sanity max never above 0 on any sampled frame (depth readback looks empty)" }
+                Write-Output "ADDON_MV_SANITY case=$($case.Name) demo_frames=$mvEqual addon_frames=$($addonMv.Count) equal=$mvEqual max_abs=$($addonMvMax.ToString('0.######', $invariant))"
+                Write-Output "ADDON_DEPTH_SANITY case=$($case.Name) frames=$depthChecked format_equals_demo_resource_contract=1 nonfinite=0 out_of_range=0 max_seen=$($depthMaxSeen.ToString('0.######', $invariant)) demo_counterpart=none"
+            }
 
             $jitterLines = @($trace | Where-Object { $_ -match '\bevent=jitter_delta\b' })
             $jitterFrames = @{}; $validCount = 0; $reasons = @{}; $maxJitterError = 0.0

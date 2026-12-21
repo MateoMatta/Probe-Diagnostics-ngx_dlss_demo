@@ -52,6 +52,8 @@
         $ngxObserve = $null
         if ($AddonNgxObserveOnly -and -not $AddonNgxObserveOff) { $ngxObserve = '1' }
         [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_NGX_OBSERVE', $ngxObserve, 'Process')
+        # E1.8b: declared test-mode readback of depth/MV by the add-on (second opt-in variable; off whenever the observer is off).
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_NGX_READBACK', $ngxObserve, 'Process')
         $detailStart = $null
         if ($case.Name -in @('frame-correlation', 'gbuffer-content')) { $detailStart = '115' }
         if ($ResizeBackBufferOnly) { $detailStart = if ($ResizeBackBufferStep -eq 1) { '118' } else { '238' } }
