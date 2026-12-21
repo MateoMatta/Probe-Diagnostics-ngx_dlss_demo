@@ -54,12 +54,17 @@
         # E1.10: minimal core init. core-init requires it; every other case must show no core_init / core_shutdown event (env var unset).
         $addonCoreLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=core_(init|shutdown)\b' }) }
         if ($case.Name -eq 'core-init') { Assert-AddonCoreInit $addon $caseDirectory $case.Name }
-        elseif ($case.Name -eq 'upscale-create') { Assert-AddonCoreInit $addon $caseDirectory $case.Name }
+        elseif ($case.Name -in @('upscale-create', 'upscale-eval') -or $AddonUpscaleActive) { Assert-AddonCoreInit $addon $caseDirectory $case.Name }
         elseif ($addonCoreLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonCoreLines.Count) core_init/core_shutdown events with OPTISCALER_ADDON_CORE_INIT unset" }
         # E1.11a: native FSR 2.2 DX11 create/release in the add-on. upscale-create requires it; every other case must show no addon_upscale_* event.
-        $addonUpscaleLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_upscale_' }) }
+        $addonUpscaleLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_upscale_(route|create|cycle|handles)\b' }) }
         if ($case.Name -eq 'upscale-create') { Assert-AddonUpscaleCreate $addon $case.Name }
         elseif ($addonUpscaleLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonUpscaleLines.Count) addon_upscale_* events with OPTISCALER_ADDON_UPSCALE_CREATE unset" }
+        # E1.11b: evaluation into an add-on-owned texture. upscale-eval requires it (after the ngx-observe assertions below); every other case
+        # must show none of its events.
+        $addonEvalLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_upscale( |_(eval_|control\b|state\b|release\b|trivial\b|edge\b))' }) }
+        if ($AddonUpscaleActive -and $case.Name -ne 'upscale-eval') { Assert-AddonUpscaleEval $trace $addon $case.Name }
+        elseif ($case.Name -ne 'upscale-eval' -and $addonEvalLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonEvalLines.Count) addon_upscale evaluation events with OPTISCALER_ADDON_UPSCALE_EVAL unset" }
         # V2 (Stage 1 c, GITC-inspired): NGX parameter readback, MV sanity and jitter-delta tracking, all on the sampled frames
         # that carry an eval contract. Negative controls live in the trace: missing_key_control must be not_found and the
         # MV selftest must detect its synthetic NaN/Inf/huge values exactly.
@@ -84,7 +89,7 @@
             # carries color/output/depth/motion and is checked against the real resources above). Pairing: addon `frame` = ordinal of the
             # evaluate seen by the hook = demo frame (DLSS runs from frame 1 in this case); equal counts over the demo's sampled frames.
             $observeLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_ngx_evaluate\b' }) }
-            if ($case.Name -eq 'ngx-observe') {
+            if ($case.Name -in @('ngx-observe', 'upscale-eval')) {
                 if ($observeLines.Count -eq 0) { throw "$($case.Name): add-on logged 0 addon_ngx_evaluate events (OPTISCALER_ADDON_NGX_OBSERVE unset or hook not installed)" }
                 $hookLines = @($addon | Where-Object { $_ -match '\bevent=addon_ngx_hook status=installed module=\S*nvngx\.dll symbol=NVSDK_NGX_D3D11_EvaluateFeature\b' })
                 if ($hookLines.Count -ne 1) { throw "$($case.Name): expected exactly one addon_ngx_hook status=installed line, saw $($hookLines.Count)" }
@@ -123,9 +128,11 @@
                 if ($paired -ne $contracts.Count) { throw "$($case.Name): paired $paired addon evaluates for $($contracts.Count) demo eval contracts" }
                 Write-Output "ADDON_NGX_OBSERVE case=$($case.Name) demo_sampled=$($contracts.Count) addon_total=$($observeLines.Count) paired=$paired pointers_equal=4/4 hook=$($hookLines[0] -replace '^.*module=(\S+) symbol=(\S+) .*$','$1!$2')"
             }
-            elseif ($observeLines.Count -ne 0) { throw "$($case.Name): add-on logged $($observeLines.Count) addon_ngx_evaluate events with OPTISCALER_ADDON_NGX_OBSERVE unset" }
+            elseif (-not $AddonUpscaleActive -and $observeLines.Count -ne 0) { throw "$($case.Name): add-on logged $($observeLines.Count) addon_ngx_evaluate events with OPTISCALER_ADDON_NGX_OBSERVE unset" }
             $addonE18b = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=(addon_ngx_params|addon_mv_sanity|addon_depth_sanity|addon_readback_mode|addon_ngx_readback|addon_ngx_readback_summary)\b' }) }
-            if ($case.Name -ne 'ngx-observe' -and $addonE18b.Count -ne 0) { throw "$($case.Name): add-on logged $($addonE18b.Count) E1.8b events (addon_ngx_params / *_sanity / readback) with the observer env vars unset" }
+            if ($case.Name -notin @('ngx-observe', 'upscale-eval') -and -not $AddonUpscaleActive -and $addonE18b.Count -ne 0) { throw "$($case.Name): add-on logged $($addonE18b.Count) E1.8b events (addon_ngx_params / *_sanity / readback) with the observer env vars unset" }
+
+            if ($case.Name -eq 'upscale-eval') { Assert-AddonUpscaleEval $trace $addon $case.Name }
 
             $mvLines = @($trace | Where-Object { $_ -match '\bevent=mv_sanity (?!stage=)' })   # E1.3: stage=pre_clear/post_render_mv lines are checked by Assert-Frame1Mv
             $mvFrames = @{}; $mvMax = 0.0
@@ -154,7 +161,7 @@
             # as 1.0 (same model as the demo's ngx_param_readback). addon_mv_sanity must equal the demo mv_sanity field by field.
             # addon_depth_sanity has no demo counterpart (the demo prints no depth statistics): its size/format/offset are checked
             # against the demo resource_contract role=depth and its statistics for self-consistency only.
-            if ($case.Name -eq 'ngx-observe') {
+            if ($case.Name -in @('ngx-observe', 'upscale-eval')) {
                 $demoNum = { param($t) [double]::Parse($t, $invariant) }
                 $contractRaw = @{}
                 foreach ($line in @($trace | Where-Object { $_ -match '\bevent=ngx_dx11_eval_contract\b' })) { [void]($line -match '\bframe=(\d+) event='); $contractRaw[$Matches[1]] = $line }
