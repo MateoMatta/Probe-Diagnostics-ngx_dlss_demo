@@ -1,0 +1,5 @@
+# SHA256 of archived, never-to-be-modified files (E1.12, 2026-12-21). Format: <sha256>  <file name relative to this folder>
+d3dfa8bdbc7e5841157124006f196c9c65a60ef04135613a7c0edf5c58d558cd  dx11-diagnostic-harness-V1.ps1
+f99a0b9fbadaf725c3b8e538bc584f955627a3dac4805438100c1d1ba3e71de4  dx11-diagnostic-harness-V2.ps1
+9cbe9cf2701c4fafdeb982aded262fec038750e3500c69867dbad400d86db881  TemporalDiagnostics-pre-E1.12.cpp
+8c9749f0a8aff069f597aadcab831a8e39eb776c1c4b7f4c1be4b4bc956cce99  TemporalDiagnostics-pre-E1.12.h

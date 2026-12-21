@@ -1451,6 +1451,18 @@ public:
 
             preTonemapping = m_ui.PreTonemapping;
         }
+#if USE_DX11
+        else
+        {
+            // E1.7a-fix: optional DLSS-equivalent sampler LOD bias for the TAA RenderDoc capture (inert without the flag).
+            float likeDlssBias = 0.f;
+            if (temporal_diagnostics::diagnostic_lod_bias_like_dlss(renderSize.x, likeDlssBias))
+            {
+                lodBias = likeDlssBias;
+                m_ui.DefaultLodBias = lodBias;
+            }
+        }
+#endif
 
         if (!m_RenderTargets || m_RenderTargets->IsUpdateRequired(requiredRendertargetSize, displaySize, preTonemapping
             ))
@@ -1539,6 +1551,10 @@ public:
 
         m_ui.ShaderReloadRequested = false;
 
+#if USE_DX11
+        // E1.7a: in-process RenderDoc capture of frame N (inert unless -diagnostic-renderdoc-capture-frame is given).
+        temporal_diagnostics::renderdoc_frame_begin(m_DiagnosticFrame + 1);
+#endif
         m_CommandList->open();
 #if USE_DX11
         if (m_ui.DiagnosticObjects)
@@ -2756,6 +2772,10 @@ int main(int argc, char *argv[])
     }
 #endif
 
+#if defined(_WIN32) && USE_DX11
+    // E1.7a: must run before the D3D11 device is created so RenderDoc can hook it.
+    temporal_diagnostics::renderdoc_init();
+#endif
     DeviceManager* deviceManager = DeviceManager::Create(api);
     const char* apiString = nvrhi::utils::GraphicsAPIToString(deviceManager->GetGraphicsAPI());
 
@@ -2796,6 +2816,9 @@ int main(int argc, char *argv[])
         deviceManager->RunMessageLoop();
     }
 
+#if defined(_WIN32) && USE_DX11
+    temporal_diagnostics::renderdoc_finish();
+#endif
     deviceManager->Shutdown();
 #ifdef _DEBUG
     deviceManager->ReportLiveObjects();

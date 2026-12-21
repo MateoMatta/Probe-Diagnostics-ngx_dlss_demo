@@ -172,5 +172,16 @@ namespace temporal_diagnostics
     void draw_diagnostic_hud(nvrhi::IDevice* device, nvrhi::ICommandList* commandList,
                              donut::engine::CommonRenderPasses* passes, nvrhi::IFramebuffer* framebuffer,
                              const nvrhi::Viewport& viewport);
+    // E1.7a: optional in-process RenderDoc capture of ONE frame, only when -diagnostic-renderdoc-capture-frame <N> is on the
+    // command line. renderdoc_init loads renderdoc.dll only then (already injected, else OPTISCALER_RENDERDOC_DLL, else the
+    // default install path). renderdoc_frame_begin(frame) is called at the start of every Render call with the frame number
+    // the trace will use; it starts the capture when frame == N and ends it at the start of the next call.
+    // renderdoc_finish logs event=renderdoc_capture_end status=not_reached when N was never reached.
+    void renderdoc_init();
+    void renderdoc_frame_begin(uint64_t frame);
+    void renderdoc_finish();
+    // E1.7a-fix: true (and bias set) when -diagnostic-lod-bias-like-dlss <displayWidth> is on the command line; bias is the DLSS
+    // formula log2(renderWidth / displayWidth) - 1, logged once as event=diagnostic_lod_bias.
+    bool diagnostic_lod_bias_like_dlss(int renderWidth, float& bias);
 }
 #endif

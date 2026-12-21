@@ -16,7 +16,7 @@ By extending NVIDIA's original sample app and pairing it with custom diagnostic 
 
 3. Inspect DirectX 11 compute shader descriptor bindings (SRV/UAV/Samplers/CBVs) and evaluate immediate context completion timing.
 
-4. Execute automated, reproducible diagnostic test suites via PowerShell harnesses (`dx11-diagnostic-harness-V2.ps1`; V1 archived in `archive/`).
+4. Execute automated, reproducible diagnostic test suites via PowerShell harnesses (`dx11-diagnostic-harness-V3.ps1`; V1 archived in `archive/`).
 
 ## Third-Party Licenses & Disclaimer
 
@@ -79,13 +79,13 @@ To run the pre-built binaries directly:
 
 ## Diagnostic Suite & Harness Usage
 
-This repository includes a PowerShell automation harness: `dx11-diagnostic-harness-V2.ps1` (V1 is kept unchanged for reference in `archive/dx11-diagnostic-harness-V1.ps1`). V2 keeps every V1 assertion and adds `-ContinueOnError`, `-FastExit`, `-ShaderPath`, ReShade.log archiving and new cases.
+This repository includes a PowerShell automation harness: `dx11-diagnostic-harness-V3.ps1` (V1 is kept unchanged for reference in `archive/dx11-diagnostic-harness-V1.ps1`). V3 is V2 split mechanically into a thin entry script plus modules under `harness/` (E1.12; V2 is archived unchanged in `archive/`). It keeps every V1 assertion and adds `-ContinueOnError`, `-FastExit`, `-ShaderPath`, ReShade.log archiving and new cases.
 
 ### Harness Execution Example:
 
 ```powershell
 $demo = (Get-Location).Path
-.\dx11-diagnostic-harness-V2.ps1 `
+.\dx11-diagnostic-harness-V3.ps1 `
     -Executable (Join-Path $demo 'bin\ngx_dlss_demo\ngx_dlss_demo_diagnostics.exe') `
     -MediaPath (Join-Path $demo 'media') `
     -OutputPath (Join-Path $demo 'diagnostic-results\run-001')
@@ -201,7 +201,7 @@ The earlier second-layer pilot failed to finish because only the `main` shader b
 
 With the corrected capture, two runs per profile and view were byte-identical across all eight candidate layers and selected-surface rows. Each of the 30 forward and 59 reverse depth changes had a candidate with matching ID, D24 depth and UV in both profiles that matched one selected surface. The candidate opacities crossed `clip` in 29 forward and 58 reverse cases. Hits by zero-based layer were `25,4,1,0,0,0,0,0` and `37,15,5,1,0,1,0,0`; thus candidates were found for all 27 previously unresolved pixels. These observations support the threshold mechanism but do not establish primitive identity or identical derivatives from ID, depth and UV alone.
 
-E1.5 (2026-12-21) regenerated these 89 coordinates in the current pipeline with temporary per-application NVIDIA profiles (`tools\NvDrsProfile.cpp`, `tools\New-ProfileChangedPixels.ps1`; profiles removed afterwards) and published them in `evidence\scene-profile-changed-pixels.txt`. The reverse view is reconstructed as the same camera rotated 180 degrees (`-SceneReverseView`); it reproduces the 59/28 counts and the layer histogram above, which is strong circumstantial evidence but not proof that it is the original framing. V2 adds an opaque-depth ceiling to the beyond-layer-8 count and prints `LIMIT_VS_CHANGED limit=<n> limit_visible=<m> changed=89 intersection=<k> ...`, asserting `m <= n`; the control `-SceneOpaqueCeilingOff` must give `m == n`. Forward: 70 limit pixels, 31 visible, 1 intersecting the 30 changed pixels (0 visible). Reverse: 646, 358, 7. The limit set covers at most 4 of the 27 unresolved pixels, an overlap consistent with chance among alpha-covered pixels, so it does not explain them.
+E1.5 (2026-12-21) regenerated these 89 coordinates in the current pipeline with temporary per-application NVIDIA profiles (`tools\NvDrsProfile.cpp`, `tools\New-ProfileChangedPixels.ps1`; profiles removed afterwards) and published them in `evidence\scene-profile-changed-pixels.txt`. The reverse view is reconstructed as the same camera rotated 180 degrees (`-SceneReverseView`); it reproduces the 59/28 counts and the layer histogram above, which is strong circumstantial evidence but not proof that it is the original framing. V3 adds an opaque-depth ceiling to the beyond-layer-8 count and prints `LIMIT_VS_CHANGED limit=<n> limit_visible=<m> changed=89 intersection=<k> ...`, asserting `m <= n`; the control `-SceneOpaqueCeilingOff` must give `m == n`. Forward: 70 limit pixels, 31 visible, 1 intersecting the 30 changed pixels (0 visible). Reverse: 646, 358, 7. The limit set covers at most 4 of the 27 unresolved pixels, an overlap consistent with chance among alpha-covered pixels, so it does not explain them.
 
 An additional opt-in diagnostic re-renders the same material-ID pass with alpha-to-coverage disabled for alpha-tested materials, retaining its native slot-0 format and `clip`. The original G-buffer and enabled ID/reference passes are checked to have equal depths; the harness checks the disabled pass's complete depth comparison, logs changed coordinates and rejects farther results. With profile value 1, two runs per view both recovered the candidate depth at forward `(224,103)` and reverse `(224,97)`, the two cases where both measured opacities exceeded 0.5. This directly supports alpha-to-coverage as the difference in this diagnostic comparison; the original G-buffer and ID pass use different shader outputs and attachment counts. An unrelated reverse `(32,106)` also changed when coverage was disabled. The mapping remains implementation-dependent, and these controls do not establish driver conformance.
 
@@ -281,6 +281,18 @@ export DISPLAY=:0
 ```
 
 ## HOW TO
+**0. Install the `stage-harness` Claude Code skill (after cloning)**
+
+The parent repository (`OptiScaler-as-ReShade-Addon-32-64bits`) ships a project skill at `.claude/skills/stage-harness/` (harness run summaries, regression runner, replay mutations, repo hygiene, run-metric comparison, worker/checker brief templates and the log-reading policy). It is active automatically when Claude Code runs inside this repository. Once you have downloaded the repository, if you also want it available in your other projects, open Claude Code in the parent repository root and send Claude this prompt:
+
+```text
+Copy the project skill folder .claude/skills/stage-harness/ (including scripts/ and references/) from this repository (the parent OptiScaler-as-ReShade-Addon-32-64bits root) into my user skills folder (%USERPROFILE%\.claude\skills\stage-harness\ on Windows, ~/.claude/skills/stage-harness/ elsewhere). Do not overwrite an existing copy without asking me first; if one exists, show me the differences. Keep files byte-identical (ASCII, CRLF). Afterwards list the copied files, verify their SHA256 hashes match the originals, and confirm the skill appears in the available skills list.
+```
+
+The parent project also ships two hooks in `.claude/settings.json` (`.claude/hooks/pre-guard.ps1` blocks deleting anything inside `harness-runs` and any change to the archived V1 harness; `.claude/hooks/post-hygiene.ps1` runs the hygiene check after edits to the project's own code files). Open `/hooks` once (or restart Claude Code) after cloning so they load.
+
+----------------------------------
+
 **I. Push changes in the NGX DLSS Demo**
 
 #General location from Optiscaler as ReShade Addon to access NGX DLSS Demo folder

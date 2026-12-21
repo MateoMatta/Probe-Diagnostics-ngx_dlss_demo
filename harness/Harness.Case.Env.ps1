@@ -1,0 +1,99 @@
+# Harness.Case.Env.ps1 - part of dx11-diagnostic-harness-V3.ps1 (E1.12 mechanical extraction; dot-sourced in the entry script scope).
+# Content: Per-case environment variables and demo launch preparation. Original V2 lines 856-952 moved as-is (only $PSScriptRoot -> $DemoRoot).
+        $readback = $null
+        if ($case.Readback) { $readback = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_READBACK', $readback, 'Process')
+        $historyTest = $null
+        if ($HistoryOnly -and $case.Name -eq 'history-taa') { $historyTest = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_TAA_HISTORY_TEST', $historyTest, 'Process')
+        $taaInfluenceTest = $null
+        if ($TaaInfluenceOnly -and $case.Name -eq 'history-taa') { $taaInfluenceTest = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_TAA_INFLUENCE_TEST', $taaInfluenceTest, 'Process')
+        $resizeSyncTest = $null
+        if ($ResizeGpuOnly -and $case.Name -eq 'resource-resize-dlss') { $resizeSyncTest = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_DLSS_RESIZE_SYNC_TEST', $resizeSyncTest, 'Process')
+        $resizeBindingTest = $null
+        if ($ResizeBackBufferOnly) { $resizeBindingTest = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_RESIZE_BINDING_TEST', $resizeBindingTest, 'Process')
+        $gbufferContentTest = $null
+        if ($GBufferContentOnly) { $gbufferContentTest = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_GBUFFER_CONTENT_TEST', $gbufferContentTest, 'Process')
+        $gbufferReferenceTest = $null
+        if ($GBufferReferenceOnly) { $gbufferReferenceTest = '1' }
+        if ($GBufferMaterialOnly) { $gbufferReferenceTest = '2' }
+        if ($ToksvigOnly) { $gbufferReferenceTest = '3' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_GBUFFER_REFERENCE_TEST', $gbufferReferenceTest, 'Process')
+        $jitterRasterTest = $null
+        if ($JitterRasterOnly) { $jitterRasterTest = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_JITTER_RASTER_TEST', $jitterRasterTest, 'Process')
+        $gbufferJitterTest = $null
+        if ($GBufferJitterOnly) { $gbufferJitterTest = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_GBUFFER_JITTER_TEST', $gbufferJitterTest, 'Process')
+        $sceneJitterTest = $null
+        if ($SceneJitterOnly) { $sceneJitterTest = '1' }
+        if ($ScenePhaseSweepOnly) { $sceneJitterTest = '2' }
+        $sceneMipTest = $null
+        if ($SceneMipOnly) { $sceneMipTest = '1' }
+        if ($SceneSamplingOnly) { $sceneMipTest = '2' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_SCENE_MIP_TEST', $sceneMipTest, 'Process')
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_SCENE_JITTER_TEST', $sceneJitterTest, 'Process')
+        $sceneCoverageTest = $null
+        if ($SceneCoverageCapture) { $sceneCoverageTest = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_SCENE_COVERAGE_TEST', $sceneCoverageTest, 'Process')
+        $envOpaqueCeilingValue = $null
+        if ($SceneOpaqueCeilingOff) { $envOpaqueCeilingValue = '0' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_SCENE_OPAQUE_CEILING', $envOpaqueCeilingValue, 'Process')
+        $envReverseViewValue = $null
+        if ($SceneReverseView) { $envReverseViewValue = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_SCENE_REVERSE_VIEW', $envReverseViewValue, 'Process')
+        $envIdentityValue = $null
+        if ($GBufferIdentityOff) { $envIdentityValue = '0' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_GBUFFER_IDENTITY', $envIdentityValue, 'Process')
+        $detailStart = $null
+        if ($case.Name -in @('frame-correlation', 'gbuffer-content')) { $detailStart = '115' }
+        if ($ResizeBackBufferOnly) { $detailStart = if ($ResizeBackBufferStep -eq 1) { '118' } else { '238' } }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_PROBE_DETAIL_START', $detailStart, 'Process')
+        $allBindings = $null
+        if ($case.Name -eq 'all-target-bindings') { $allBindings = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_PROBE_ALL_TARGET_BINDINGS', $allBindings, 'Process')
+        $shaderBindings = $null
+        if ($case.Name -eq 'shader-bindings') { $shaderBindings = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_PROBE_SHADER_BINDINGS', $shaderBindings, 'Process')
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_GPU_SYNC_TEST', $shaderBindings, 'Process')
+        $identity = $null
+        if ($case.Name -eq 'identity-selftest') { $identity = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_IDENTITY_SELFTEST', $identity, 'Process')
+        $lifetimes = $null
+        if ($case.Name -in @('resource-resize', 'resource-resize-dlss', 'multi-swapchain', 'late-addon-resource', 'gpu-pipeline-dlss')) { $lifetimes = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_PROBE_RESOURCE_LIFETIMES', $lifetimes, 'Process')
+        $pipeline = $null
+        if ($case.Name -in @('gpu-pipeline', 'gpu-pipeline-dlss')) { $pipeline = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_GPU_PIPELINE_TEST', $pipeline, 'Process')
+        $multiSwap = $null
+        if ($case.Name -eq 'multi-swapchain') { $multiSwap = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_MULTISWAP_TEST', $multiSwap, 'Process')
+        $caseDirectory = Join-Path $output $case.Name
+        if (-not $Replay) { New-Item -ItemType Directory -Path $caseDirectory | Out-Null }
+        $lateAddonPath = $null
+        if (-not $Replay -and $case.Name -eq 'late-addon-resource') {
+            $lateDirectory = Join-Path $caseDirectory 'late-addon'
+            New-Item -ItemType Directory -Path $lateDirectory | Out-Null
+            foreach ($file in @('OptiScaler.addon64', 'OptiScaler.ini')) {
+                Copy-Item -LiteralPath (Join-Path $workingDirectory $file) -Destination $lateDirectory
+            }
+            $lateAddonPath = Join-Path $lateDirectory 'OptiScaler.addon64'
+        }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_LATE_ADDON_PATH', $lateAddonPath, 'Process')
+        $existingLogs = @{}
+        if (-not $Replay) {
+        foreach ($pattern in @('TemporalInputs_*.log', 'OptiScaler-ReShade_*.log')) {
+            Get-ChildItem -LiteralPath $workingDirectory -Filter $pattern | ForEach-Object {
+                $existingLogs[$_.FullName] = $true
+            }
+        }
+        $preArchive = Move-ReShadeLogToArchive $workingDirectory 'pre' $case.Name
+        if ($preArchive) { Write-Output "RESHADE_LOG_ARCHIVED phase=pre case=$($case.Name) path=$preArchive" }
+        $stressArgument = if ($StressFps) { ' -stress-fps' } else { '' }
+        $process = Start-Process -FilePath $executablePath -WorkingDirectory $workingDirectory `
+            -ArgumentList "-d3d11 -width 640 -height 360 $($case.Args)$stressArgument" -PassThru
+        }

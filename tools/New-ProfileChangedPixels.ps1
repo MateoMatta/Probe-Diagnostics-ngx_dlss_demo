@@ -1,5 +1,5 @@
 # E1.5: publishes the pixels whose selected-surface depth (D24) differs between two values of the NVIDIA driver setting
-# PS_TEXFILTER_DISABLE_TRILIN_SLOPE (0 vs 1), per view, in the per-pixel format used by V2:
+# PS_TEXFILTER_DISABLE_TRILIN_SLOPE (0 vs 1), per view, in the per-pixel format used by V3:
 #   event=scene_profile_changed_pixel view=<forward|reverse> x=<x> y=<y> depth_v0=<D24> depth_v1=<D24> material_v0=<hex> material_v1=<hex> hit_layer=<0..7>
 # hit_layer = zero-based alpha layer whose captured candidate (material id + D24 depth) equals the selected surface of either
 # profile value; hit_layer >= 1 means the nearest alpha candidate was NOT the selected surface (the "27" of README.md).
