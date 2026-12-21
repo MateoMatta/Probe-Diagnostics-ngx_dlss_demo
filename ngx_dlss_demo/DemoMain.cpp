@@ -249,15 +249,28 @@ public:
     using DiagnosticMaterialIdPass::DiagnosticMaterialIdPass;
 };
 
+// E1.5: depth of the opaque (non-alpha-tested) geometry only; the ceiling for the visible-limit count.
+class DiagnosticOpaqueDepthPass : public DiagnosticNoAlphaCoveragePass
+{
+public:
+    using DiagnosticNoAlphaCoveragePass::DiagnosticNoAlphaCoveragePass;
+    bool SetupMaterial(const Material* material, nvrhi::GraphicsState& state) override
+    {
+        return material && material->domain != MD_ALPHA_TESTED &&
+            DiagnosticNoAlphaCoveragePass::SetupMaterial(material, state);
+    }
+};
+
 class DiagnosticFrontAlphaPass : public DiagnosticMaterialIdPass, public IGeometryDrawObserver
 {
 public:
-    // Capture: the existing candidate/peel passes. Tie / Deeper: depth-test-free additive counting passes.
-    enum class Mode { Capture, Tie, Deeper };
+    // Capture: the existing candidate/peel passes. Tie / Deeper / DeeperVisible: depth-test-free additive counting passes.
+    enum class Mode { Capture, Tie, Deeper, DeeperVisible };
 private:
     Mode m_Mode = Mode::Capture;
     nvrhi::TextureHandle m_PreviousIdentity[3];
     nvrhi::TextureHandle m_PreviousDepth;
+    nvrhi::TextureHandle m_OpaqueDepth;
     nvrhi::BufferHandle m_DrawIdBuffer;
     std::unordered_map<const BufferGroup*, uint32_t> m_BufferGroups;
     std::vector<const BufferGroup*> m_GroupList;
@@ -293,6 +306,7 @@ protected:
                                            MaterialDomain) override
     {
         const char* entry = m_Mode == Mode::Tie ? "main_tie" : m_Mode == Mode::Deeper ? "main_deeper" :
+                            m_Mode == Mode::DeeperVisible ? "main_deeper_visible" :
                             m_PreviousDepth ? "main_peel" : "main";
         return shaders.CreateShader(ShaderLocation::FRAMEWORK, "passes/material_front_alpha_ps.hlsl",
                                     entry, nullptr, nvrhi::ShaderType::SHADER_PIXEL);
@@ -308,12 +322,15 @@ protected:
         if (m_Mode == Mode::Tie)
             for (uint32_t i = 0; i < 3; ++i)
                 bindings.PS.push_back(nvrhi::BindingSetItem::Texture_SRV(5 + i, m_PreviousIdentity[i]));
+        if (m_Mode == Mode::DeeperVisible && m_OpaqueDepth)
+            bindings.PS.push_back(nvrhi::BindingSetItem::Texture_SRV(8, m_OpaqueDepth));
         bindings.trackLiveness = params.trackLiveness;
         nvrhi::utils::CreateBindingSetAndLayout(m_Device, bindings, layout, set);
     }
 public:
     using DiagnosticMaterialIdPass::DiagnosticMaterialIdPass;
     void SetPreviousDepth(nvrhi::ITexture* depth) { m_PreviousDepth = depth; }
+    void SetOpaqueDepth(nvrhi::ITexture* depth) { m_OpaqueDepth = depth; }
     void SetMode(Mode mode) { m_Mode = mode; }
     void SetPreviousIdentity(nvrhi::ITexture* material, nvrhi::ITexture* positionPrimitive, nvrhi::ITexture* draw)
     {
@@ -363,6 +380,113 @@ public:
         return material && material->domain == MD_ALPHA_TESTED &&
             DiagnosticMaterialIdPass::SetupMaterial(material, state);
     }
+};
+
+// E1.6: identity of the ORIGINAL G-buffer pass. Same geometry, view and vertex shader as GBufferFillPass, but the original
+// depth is bound read-only with depth func EQUAL: only the fragments that produced the kept depth pass. The pixel shader
+// replicates the original clip; alpha-to-coverage is replicated for alpha-tested materials (SV_Target0.a = opacity, like the
+// original diffuse channel). Mode::Identity writes (materialID, SV_PrimitiveID, draw ordinal, 1) to an RGBA32_UINT target
+// (last passing fragment wins); Mode::Count adds 1 per passing fragment to an RGBA32F target (count > 1 = ambiguous).
+// Known differences from the original pass: draws are not batched (the observer disables batching, so instanced runs become
+// single draws; rasterization is identical), and SV_Target0 is a separate texture of the slot-0 format, so the original
+// G-buffer is never bound or written.
+class DiagnosticGBufferIdentityPass : public DiagnosticMaterialIdPass, public IGeometryDrawObserver
+{
+public:
+    enum class Mode { Identity, Count };
+private:
+    Mode m_Mode = Mode::Identity;
+    nvrhi::BufferHandle m_DrawIdBuffer;
+    std::unordered_map<const BufferGroup*, uint32_t> m_BufferGroups;
+    std::vector<const BufferGroup*> m_GroupList;
+    std::vector<temporal_diagnostics::SceneAlphaDraw> m_Draws;
+    bool m_ValidDraws = true;
+protected:
+    nvrhi::GraphicsPipelineHandle CreateGraphicsPipeline(MaterialDomain domain, const IView* view,
+        nvrhi::IFramebuffer* framebuffer, const CreateParameters& params) override
+    {
+        auto pipeline = GBufferFillPass::CreateGraphicsPipeline(domain, view, framebuffer, params);
+        if (!pipeline || pipeline->GetDesc().primType != nvrhi::PrimitiveType::TRIANGLE_LIST ||
+            pipeline->GetDesc().GS)
+        {
+            temporal_diagnostics::fail_scene_subpixel("identity_primitive_topology");
+            return nullptr;
+        }
+        auto desc = pipeline->GetDesc();
+        auto& depthState = desc.renderState.depthStencilState;
+        depthState.depthFunc = nvrhi::DepthStencilState::COMPARISON_EQUAL;
+        depthState.depthWriteMask = nvrhi::DepthStencilState::DEPTH_WRITE_MASK_ZERO;
+        depthState.stencilEnable = false;
+        desc.renderState.blendState.alphaToCoverage = domain == MD_ALPHA_TESTED;
+        if (m_Mode == Mode::Count)
+        {
+            auto& blend = desc.renderState.blendState;
+            blend.blendEnable[1] = true;
+            blend.srcBlend[1] = nvrhi::BlendState::BLEND_ONE;
+            blend.destBlend[1] = nvrhi::BlendState::BLEND_ONE;
+            blend.blendOp[1] = nvrhi::BlendState::BLEND_OP_ADD;
+            blend.srcBlendAlpha[1] = nvrhi::BlendState::BLEND_ONE;
+            blend.destBlendAlpha[1] = nvrhi::BlendState::BLEND_ONE;
+            blend.blendOpAlpha[1] = nvrhi::BlendState::BLEND_OP_ADD;
+        }
+        return m_Device->createGraphicsPipeline(desc, framebuffer);
+    }
+    nvrhi::ShaderHandle CreatePixelShader(ShaderFactory& shaders, const IView*, const CreateParameters&,
+                                           MaterialDomain) override
+    {
+        return shaders.CreateShader(ShaderLocation::FRAMEWORK, "passes/gbuffer_identity_ps.hlsl",
+                                    m_Mode == Mode::Count ? "main_count" : "main_identity", nullptr,
+                                    nvrhi::ShaderType::SHADER_PIXEL);
+    }
+    void CreateViewBindings(nvrhi::BindingLayoutHandle& layout, nvrhi::BindingSetHandle& set,
+                            const CreateParameters& params) override
+    {
+        nvrhi::BindingSetDesc bindings;
+        bindings.VS = { nvrhi::BindingSetItem::ConstantBuffer(0, m_GBufferCB) };
+        bindings.PS = { nvrhi::BindingSetItem::ConstantBuffer(2, m_DrawIdBuffer) };
+        bindings.trackLiveness = params.trackLiveness;
+        nvrhi::utils::CreateBindingSetAndLayout(m_Device, bindings, layout, set);
+    }
+public:
+    using DiagnosticMaterialIdPass::DiagnosticMaterialIdPass;
+    void SetMode(Mode mode) { m_Mode = mode; }
+    bool PrepareDrawIdentity(const std::vector<MeshInfo*>& meshes)
+    {
+        m_DrawIdBuffer = m_Device->createBuffer(
+            nvrhi::utils::CreateConstantBufferDesc(16, "DiagnosticGBufferIdentityDrawId"));
+        if (!m_DrawIdBuffer)
+            return false;
+        for (const auto* mesh : meshes)
+        {
+            if (!mesh || !mesh->buffers)
+                return false;
+            if (m_BufferGroups.find(mesh->buffers) == m_BufferGroups.end())
+            {
+                m_BufferGroups.emplace(mesh->buffers, static_cast<uint32_t>(m_BufferGroups.size() + 1));
+                m_GroupList.push_back(mesh->buffers);
+            }
+        }
+        return true;
+    }
+    void BeforeDraw(nvrhi::ICommandList* commands, const Material* material, const BufferGroup* buffers,
+                    const nvrhi::DrawArguments& args) override
+    {
+        const auto group = m_BufferGroups.find(buffers);
+        if (!commands || !material || material->materialID <= 0 || group == m_BufferGroups.end() ||
+            args.instanceCount != 1 || m_Draws.size() >= 16777216)
+        {
+            m_ValidDraws = false;
+            return;
+        }
+        m_Draws.push_back({ static_cast<uint32_t>(material->materialID), group->second,
+                            args.startIndexLocation, args.startVertexLocation, args.startInstanceLocation,
+                            args.vertexCount, args.instanceCount });
+        const uint32_t constants[4] = { static_cast<uint32_t>(m_Draws.size()), 0, 0, 0 };
+        commands->writeBuffer(m_DrawIdBuffer, constants, sizeof(constants));
+    }
+    bool ValidDraws() const { return m_ValidDraws && !m_Draws.empty(); }
+    const std::vector<temporal_diagnostics::SceneAlphaDraw>& Draws() const { return m_Draws; }
+    const std::vector<const BufferGroup*>& Groups() const { return m_GroupList; }
 };
 
 class DiagnosticObjectIdPass : public GBufferFillPass
@@ -895,6 +1019,13 @@ public:
         {
             m_Camera.LookAt(float3(0.f, 1.8f, 0.f),float3(1.f, 1.8f, 0.f));
             m_CameraVerticalFov = 60.f;
+        }
+        // E1.5: OPTISCALER_DEMO_SCENE_REVERSE_VIEW=1 looks the opposite way from the same position (diagnostic only).
+        if (temporal_diagnostics::scene_reverse_view_enabled())
+        {
+            const float3 position = m_Camera.GetPosition();
+            m_Camera.LookAt(position, position - m_Camera.GetDir(), m_Camera.GetUp());
+            log::info("E1.5: reverse scene view enabled");
         }
     }
 
@@ -1679,6 +1810,80 @@ public:
                                     for (const auto* mesh : m_Scene->GetMeshes())
                                         if (!mesh || mesh->numIndices > 16777216u)
                                             primitiveIdsRepresentable = false;
+                                    // E1.6: identity of the original G-buffer pass. The original slot 0 and depth are hashed before
+                                    // and after (the pass reads the depth with EQUAL and never binds slot 0).
+                                    {
+                                        const bool identityOn = temporal_diagnostics::gbuffer_identity_enabled();
+                                        temporal_diagnostics::log_gbuffer_identity_hash(GetDevice(), sources[0], sources[4],
+                                            renderSize.x, renderSize.y, "before", identityOn);
+                                        if (identityOn)
+                                        {
+                                            auto driverDesc = sources[0]->GetDesc();
+                                            driverDesc.debugName = "GBufferIdentityAlphaDriver";
+                                            auto identityDesc = sources[0]->GetDesc();
+                                            identityDesc.format = nvrhi::Format::RGBA32_UINT;
+                                            identityDesc.debugName = "GBufferIdentity";
+                                            auto identityCountDesc = sources[0]->GetDesc();
+                                            identityCountDesc.format = nvrhi::Format::RGBA32_FLOAT;
+                                            identityCountDesc.debugName = "GBufferIdentityCount";
+                                            auto alphaDriver = GetDevice()->createTexture(driverDesc);
+                                            auto identityTexture = GetDevice()->createTexture(identityDesc);
+                                            auto identityCounts = GetDevice()->createTexture(identityCountDesc);
+                                            if (!alphaDriver || !identityTexture || !identityCounts)
+                                                temporal_diagnostics::fail_scene_subpixel("create_gbuffer_identity_targets");
+                                            else
+                                            {
+                                                size_t identityDrawCount = 0;
+                                                bool identityOk = true;
+                                                std::vector<temporal_diagnostics::SceneAlphaDraw> identityDraws;
+                                                std::vector<const BufferGroup*> identityGroups;
+                                                for (int identityMode = 0; identityMode < 2 && identityOk; ++identityMode)
+                                                {
+                                                    FramebufferFactory identityFramebuffer(GetDevice());
+                                                    identityFramebuffer.RenderTargets = { alphaDriver,
+                                                        identityMode == 0 ? identityTexture : identityCounts };
+                                                    identityFramebuffer.DepthTarget = m_RenderTargets->m_Depth;
+                                                    DiagnosticGBufferIdentityPass identityPass(GetDevice(), m_CommonPasses, m_CommandList);
+                                                    identityPass.SetMode(identityMode == 0 ? DiagnosticGBufferIdentityPass::Mode::Identity
+                                                                                           : DiagnosticGBufferIdentityPass::Mode::Count);
+                                                    if (!identityPass.PrepareDrawIdentity(m_Scene->GetMeshes()))
+                                                    {
+                                                        temporal_diagnostics::fail_scene_subpixel("prepare_gbuffer_identity");
+                                                        identityOk = false;
+                                                        break;
+                                                    }
+                                                    identityPass.Init(*m_ShaderFactory, identityFramebuffer, *m_View, referenceParams);
+                                                    m_CommandList->clearTextureFloat(alphaDriver, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                                    if (identityMode == 0)
+                                                        m_CommandList->clearTextureUInt(identityTexture, nvrhi::AllSubresources, 0);
+                                                    else
+                                                        m_CommandList->clearTextureFloat(identityCounts, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                                    RenderCompositeView(m_CommandList, m_View.get(), m_ViewPrevious.get(), identityFramebuffer,
+                                                        *m_OpaqueDrawStrategy, identityPass,
+                                                        identityMode == 0 ? "GBufferIdentity" : "GBufferIdentityCount", false, &identityPass);
+                                                    if (!identityPass.ValidDraws() ||
+                                                        (identityMode == 1 && identityPass.Draws().size() != identityDrawCount))
+                                                    {
+                                                        temporal_diagnostics::fail_scene_subpixel("gbuffer_identity_draws");
+                                                        identityOk = false;
+                                                        break;
+                                                    }
+                                                    if (identityMode == 0)
+                                                    {
+                                                        identityDrawCount = identityPass.Draws().size();
+                                                        identityDraws = identityPass.Draws();
+                                                        identityGroups = identityPass.Groups();
+                                                    }
+                                                }
+                                                if (identityOk)
+                                                    temporal_diagnostics::capture_gbuffer_identity(GetDevice(), identityTexture, identityCounts,
+                                                        m_RenderTargets->m_Depth, identityDraws, identityGroups, renderSize.x, renderSize.y,
+                                                        m_Scene->GetMaterials());
+                                            }
+                                        }
+                                        temporal_diagnostics::log_gbuffer_identity_hash(GetDevice(), sources[0], sources[4],
+                                            renderSize.x, renderSize.y, "after", identityOn);
+                                    }
                                     auto frontColorDesc = sources[0]->GetDesc();
                                     frontColorDesc.format = nvrhi::Format::RGBA32_FLOAT;
                                     frontColorDesc.debugName = "SceneFrontAlpha";
@@ -1691,10 +1896,13 @@ public:
                                     // Draw-order hash of the capture pass of the current layer, and of the last counting pass run.
                                     uint64_t captureOrderHash = 0, lastCountHash = 0;
                                     unsigned hashLayer = 0;
+                                    // E1.5: depth of the opaque geometry (ceiling for the visible-limit count); cleared to far.
+                                    nvrhi::TextureHandle opaqueDepth;
                                     // Depth-test-free additive pass over the same draws: counts fragments tied with / deeper than previousDepth.
                                     auto runAlphaCount = [&](DiagnosticFrontAlphaPass::Mode mode, nvrhi::ITexture* depthIn,
                                                              nvrhi::ITexture* idMaterial, nvrhi::ITexture* idPosition,
-                                                             nvrhi::ITexture* idDraw, const char* name) -> nvrhi::TextureHandle
+                                                             nvrhi::ITexture* idDraw, const char* name,
+                                                             bool logOrder = true) -> nvrhi::TextureHandle
                                     {
                                         auto countDesc = frontColorDesc;
                                         countDesc.debugName = name;
@@ -1710,6 +1918,7 @@ public:
                                         countPass.SetMode(mode);
                                         countPass.SetPreviousDepth(depthIn);
                                         countPass.SetPreviousIdentity(idMaterial, idPosition, idDraw);
+                                        countPass.SetOpaqueDepth(opaqueDepth);
                                         if (!countPass.PrepareDrawIdentity(m_Scene->GetMeshes()))
                                         {
                                             temporal_diagnostics::fail_scene_subpixel("prepare_alpha_count_identity");
@@ -1724,7 +1933,8 @@ public:
                                             temporal_diagnostics::fail_scene_subpixel("alpha_count_draw_identity");
                                             return nullptr;
                                         }
-                                        lastCountHash = temporal_diagnostics::log_scene_alpha_draw_order(name, hashLayer, countPass.Draws());
+                                        if (logOrder)
+                                            lastCountHash = temporal_diagnostics::log_scene_alpha_draw_order(name, hashLayer, countPass.Draws());
                                         return counts;
                                     };
                                     // Identity terms are material (t5.x), primitive (t6.w) and draw (t7.x). zeroIdentity has no valid
@@ -1762,6 +1972,39 @@ public:
                                         {
                                             m_CommandList->clearTextureFloat(zeroIdentity, nvrhi::AllSubresources, nvrhi::Color(0.f));
                                             m_CommandList->clearTextureFloat(minusOneIdentity, nvrhi::AllSubresources, nvrhi::Color(-1.f));
+                                        }
+                                    }
+                                    // E1.5: opaque-only depth pre-pass. With OPTISCALER_DEMO_SCENE_OPAQUE_CEILING=0 (control) nothing is drawn
+                                    // and the depth stays at far, so the visible count must equal the plain limit count.
+                                    const bool opaqueCeiling = temporal_diagnostics::scene_opaque_ceiling_enabled();
+                                    {
+                                        auto opaqueColorDesc = sources[0]->GetDesc();
+                                        opaqueColorDesc.debugName = "SceneOpaqueCeilingColor";
+                                        auto opaqueIdDesc = sources[0]->GetDesc();
+                                        opaqueIdDesc.format = nvrhi::Format::R32_UINT;
+                                        opaqueIdDesc.debugName = "SceneOpaqueCeilingId";
+                                        auto opaqueDepthDesc = frontDepthDesc;
+                                        opaqueDepthDesc.debugName = "SceneOpaqueCeilingDepth";
+                                        auto opaqueColor = GetDevice()->createTexture(opaqueColorDesc);
+                                        auto opaqueId = GetDevice()->createTexture(opaqueIdDesc);
+                                        opaqueDepth = GetDevice()->createTexture(opaqueDepthDesc);
+                                        if (!opaqueColor || !opaqueId || !opaqueDepth)
+                                            temporal_diagnostics::fail_scene_subpixel("create_opaque_ceiling_targets");
+                                        else
+                                        {
+                                            FramebufferFactory opaqueFramebuffer(GetDevice());
+                                            opaqueFramebuffer.RenderTargets = { opaqueColor, opaqueId };
+                                            opaqueFramebuffer.DepthTarget = opaqueDepth;
+                                            DiagnosticOpaqueDepthPass opaquePass(GetDevice(), m_CommonPasses, m_CommandList);
+                                            opaquePass.Init(*m_ShaderFactory, opaqueFramebuffer, *m_View, referenceParams);
+                                            m_CommandList->clearTextureFloat(opaqueColor, nvrhi::AllSubresources, nvrhi::Color(0.f));
+                                            m_CommandList->clearTextureUInt(opaqueId, nvrhi::AllSubresources, 0);
+                                            m_CommandList->clearTextureFloat(opaqueDepth, nvrhi::AllSubresources, nvrhi::Color(1.f, 0.f, 0.f, 0.f));
+                                            if (opaqueCeiling)
+                                                RenderCompositeView(m_CommandList, m_View.get(), m_ViewPrevious.get(), opaqueFramebuffer,
+                                                    *m_OpaqueDrawStrategy, opaquePass, "SceneOpaqueCeiling", false);
+                                            temporal_diagnostics::capture_scene_opaque_depth(GetDevice(), opaqueDepth,
+                                                renderSize.x, renderSize.y, opaqueCeiling);
                                         }
                                     }
                                     for (unsigned layer = 0; layer < 8; ++layer)
@@ -1850,8 +2093,18 @@ public:
                                             if (deeper)
                                                 temporal_diagnostics::capture_scene_alpha_limit(GetDevice(), deeper,
                                                     renderSize.x, renderSize.y, 8);
+                                            if (deeper && opaqueDepth)
+                                            {
+                                                auto visible = runAlphaCount(DiagnosticFrontAlphaPass::Mode::DeeperVisible, previousDepth,
+                                                    nullptr, nullptr, nullptr, "SceneAlphaLimitVisible", false);
+                                                if (visible)
+                                                    temporal_diagnostics::capture_scene_alpha_limit_visible(GetDevice(), visible,
+                                                        renderSize.x, renderSize.y, 8, opaqueCeiling);
+                                            }
                                         }
                                     }
+                                    if (temporal_diagnostics::gbuffer_identity_enabled())
+                                        temporal_diagnostics::finish_gbuffer_identity_crosscheck();
                                     auto coverageColor = GetDevice()->createTexture(sources[0]->GetDesc());
                                     auto coverageIdDesc = sources[0]->GetDesc();
                                     coverageIdDesc.format = nvrhi::Format::R32_UINT;

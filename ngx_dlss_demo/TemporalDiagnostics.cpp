@@ -2777,6 +2777,26 @@ bool scene_coverage_test_enabled()
     return scene_coverage_setting() == 1;
 }
 
+bool scene_reverse_view_enabled()
+{
+    static const bool enabled = [] {
+        wchar_t value[8] {};
+        return GetEnvironmentVariableW(L"OPTISCALER_DEMO_SCENE_REVERSE_VIEW", value, 8) == 1 && value[0] == L'1';
+    }();
+    return enabled;
+}
+
+bool scene_opaque_ceiling_enabled()
+{
+    static const bool enabled = [] {
+        wchar_t value[8] {};
+        const DWORD size = GetEnvironmentVariableW(L"OPTISCALER_DEMO_SCENE_OPAQUE_CEILING", value, 8);
+        if (size == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) return true;
+        return !(size == 1 && value[0] == L'0');
+    }();
+    return enabled;
+}
+
 bool scene_phase_sweep_enabled(uint64_t frame)
 {
     return scene_jitter_setting() == 2 && frame >= 120 && frame <= 183;
@@ -3220,6 +3240,295 @@ void capture_scene_material_reference(nvrhi::IDevice* device, nvrhi::ITexture* c
     result.error = nullptr;
 }
 
+// ---- E1.6: identity of the ORIGINAL G-buffer pass (see DemoMain.cpp DiagnosticGBufferIdentityPass) ----
+bool gbuffer_identity_enabled()
+{
+    static const bool enabled = [] {
+        wchar_t value[8] {};
+        const DWORD size = GetEnvironmentVariableW(L"OPTISCALER_DEMO_GBUFFER_IDENTITY", value, 8);
+        if (size == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) return true;
+        return !(size == 1 && value[0] == L'0');
+    }();
+    return enabled;
+}
+
+// Reads the top-left width x height region of a texture (no format interpretation); every pixel must be bytesPerPixel wide.
+static bool read_texture_bytes(ID3D11DeviceContext* context, ID3D11Resource* resource, unsigned width, unsigned height,
+                               unsigned bytesPerPixel, std::vector<uint8_t>& bytes)
+{
+    ComPtr<ID3D11Texture2D> texture;
+    if (!context || !resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture))) ||
+        context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        return false;
+    D3D11_TEXTURE2D_DESC desc {};
+    texture->GetDesc(&desc);
+    if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1 || desc.Width < width ||
+        desc.Height < height)
+        return false;
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging)))
+        return false;
+    context->CopyResource(staging.Get(), texture.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped {};
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        return false;
+    bytes.resize(static_cast<size_t>(width) * height * bytesPerPixel);
+    for (unsigned y = 0; y < height; ++y)
+        memcpy(bytes.data() + static_cast<size_t>(y) * width * bytesPerPixel,
+               static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
+               static_cast<size_t>(width) * bytesPerPixel);
+    context->Unmap(staging.Get(), 0);
+    return true;
+}
+
+// Slot-0 (diffuse) and depth(+stencil) SHA-256 of the whole G-buffer; used to prove the identity pass leaves the original untouched.
+bool log_gbuffer_identity_hash(nvrhi::IDevice* device, nvrhi::ITexture* diffuse, nvrhi::ITexture* depth,
+                               unsigned width, unsigned height, const char* stage, bool identityOn)
+{
+    auto* context = device ? static_cast<ID3D11DeviceContext*>(device->getNativeObject(nvrhi::ObjectTypes::D3D11_DeviceContext)) : nullptr;
+    std::vector<uint8_t> slot0, depthBytes;
+    char slot0Hex[65] {}, depthHex[65] {};
+    if (!read_texture_bytes(context, native(diffuse), width, height, 4, slot0) ||
+        !read_texture_bytes(context, native(depth), width, height, 4, depthBytes) ||
+        !sha256_rgba(slot0, slot0Hex) || !sha256_rgba(depthBytes, depthHex))
+    {
+        logger().write("event=gbuffer_identity_error stage=hash_%s", stage);
+        return false;
+    }
+    logger().write("event=gbuffer_identity_hash stage=%s identity_pass=%s pixels=%llu slot0_sha256=%s depth_stencil_sha256=%s",
+                   stage, identityOn ? "on" : "off", static_cast<unsigned long long>(static_cast<size_t>(width) * height),
+                   slot0Hex, depthHex);
+    return true;
+}
+
+static uint32_t fold_hash32(uint64_t hash)
+{
+    const uint32_t folded = static_cast<uint32_t>(hash ^ (hash >> 32));
+    return folded != 0 ? folded : 1u;
+}
+
+// Normalized draw hash (stable across runs and draw orders): FNV-1a 64 folded to 32 bits over
+// materialID, SHA-256 of the buffer group's index/position/uv buffers, indexStart, vertexStart, indexCount and the
+// SHA-256 of the draw's instance transform. Excludes the draw ordinal, the buffer-group ordinal and firstInstance.
+static bool compute_draw_hashes(ID3D11DeviceContext* context, const std::vector<SceneAlphaDraw>& draws,
+                                const std::vector<const donut::engine::BufferGroup*>& groups, std::vector<uint32_t>& hashes)
+{
+    hashes.assign(draws.size(), 0);
+    auto fnv = [](uint64_t& hash, const void* data, size_t size) {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < size; ++i) { hash ^= bytes[i]; hash *= 1099511628211ull; }
+    };
+    std::vector<uint64_t> groupHash(groups.size(), 0);
+    std::vector<std::vector<uint8_t>> groupTransforms(groups.size());
+    std::set<uint32_t> used;
+    for (const auto& draw : draws)
+    {
+        if (draw.bufferGroup == 0 || draw.bufferGroup > groups.size() || !groups[draw.bufferGroup - 1])
+            return false;
+        used.insert(draw.bufferGroup);
+    }
+    for (uint32_t groupId : used)
+    {
+        const auto* group = groups[groupId - 1];
+        const auto position = group->vertexBuffers.find(donut::engine::VertexAttribute::POSITION);
+        const auto uv = group->vertexBuffers.find(donut::engine::VertexAttribute::TEXCOORD1);
+        const auto transform = group->vertexBuffers.find(donut::engine::VertexAttribute::TRANSFORM);
+        char indexHash[65] {}, positionHash[65] {}, uvHash[65] {}, transformHash[65] {};
+        if (position == group->vertexBuffers.end() || uv == group->vertexBuffers.end() ||
+            transform == group->vertexBuffers.end() ||
+            !sha256_buffer(context, group->indexBuffer, indexHash) ||
+            !sha256_buffer(context, position->second, positionHash) ||
+            !sha256_buffer(context, uv->second, uvHash) ||
+            !sha256_buffer(context, transform->second, transformHash, &groupTransforms[groupId - 1]))
+            return false;
+        uint64_t hash = 14695981039346656037ull;
+        fnv(hash, indexHash, 64); fnv(hash, positionHash, 64); fnv(hash, uvHash, 64);
+        groupHash[groupId - 1] = hash;
+    }
+    for (size_t i = 0; i < draws.size(); ++i)
+    {
+        const auto& draw = draws[i];
+        const auto& transforms = groupTransforms[draw.bufferGroup - 1];
+        const size_t offset = static_cast<size_t>(draw.firstInstance) * sizeof(donut::math::float3x4) * 2;
+        if (offset > transforms.size() || sizeof(donut::math::float3x4) > transforms.size() - offset)
+            return false;
+        std::vector<uint8_t> currentTransform(transforms.begin() + offset,
+                                              transforms.begin() + offset + sizeof(donut::math::float3x4));
+        char transformHex[65] {};
+        if (!sha256_rgba(currentTransform, transformHex))
+            return false;
+        uint64_t hash = 14695981039346656037ull;
+        const uint32_t fields[] = { draw.materialId, draw.indexStart, draw.vertexStart, draw.indexCount };
+        fnv(hash, &fields[0], sizeof(uint32_t));
+        fnv(hash, &groupHash[draw.bufferGroup - 1], sizeof(uint64_t));
+        fnv(hash, &fields[1], 3 * sizeof(uint32_t));
+        fnv(hash, transformHex, 64);
+        hashes[i] = fold_hash32(hash);
+    }
+    return true;
+}
+
+struct GBufferIdentityPixel { char kind; uint32_t material, primitive, hash, count; };
+static std::vector<GBufferIdentityPixel> gbufferIdentityMap;
+static unsigned gbufferIdentityWidth = 0, gbufferIdentityHeight = 0;
+// Second-pass (layer-0 alpha capture) identity, filled by capture_scene_front_alpha; flag = the layer-0 candidate is the
+// fragment the original pass kept (same material id and same D24 depth).
+struct AlphaIdentityPixel { bool flag; uint32_t material, primitive, hash; };
+static std::vector<AlphaIdentityPixel> sceneAlphaIdentity;
+static bool sceneAlphaIdentityValid = false;
+
+// identity: RGBA32_UINT (material, primitive, draw ordinal, written); counts: RGBA32F additive (R = fragments passing EQUAL);
+// depth: D24S8 of the original G-buffer. Logs event=gbuffer_identity and one event=gbuffer_identity_row per image row.
+bool capture_gbuffer_identity(nvrhi::IDevice* device, nvrhi::ITexture* identity, nvrhi::ITexture* counts,
+                              nvrhi::ITexture* depth, const std::vector<SceneAlphaDraw>& draws,
+                              const std::vector<const donut::engine::BufferGroup*>& groups,
+                              unsigned width, unsigned height,
+                              const std::vector<donut::engine::Material*>& materials)
+{
+    auto fail = [](const char* stage) {
+        logger().write("event=gbuffer_identity_error stage=%s", stage);
+        return false;
+    };
+    const size_t count = static_cast<size_t>(width) * height;
+    auto* context = device ? static_cast<ID3D11DeviceContext*>(device->getNativeObject(nvrhi::ObjectTypes::D3D11_DeviceContext)) : nullptr;
+    std::vector<uint8_t> idBytes, countBytes, depthBytes;
+    if (!context || draws.empty() || draws.size() > 16777216 ||
+        !read_texture_bytes(context, native(identity), width, height, 16, idBytes) ||
+        !read_texture_bytes(context, native(counts), width, height, 16, countBytes) ||
+        !read_texture_bytes(context, native(depth), width, height, 4, depthBytes))
+        return fail("readback");
+    std::vector<uint32_t> drawHashes;
+    if (!compute_draw_hashes(context, draws, groups, drawHashes))
+        return fail("draw_hash");
+    // The draw table must contain every draw once (hash collisions are reported, not hidden).
+    std::set<uint32_t> distinctHashes(drawHashes.begin(), drawHashes.end());
+    logger().write("event=gbuffer_identity_draws draws=%llu distinct_hashes=%llu",
+                   static_cast<unsigned long long>(draws.size()), static_cast<unsigned long long>(distinctHashes.size()));
+    std::vector<const donut::engine::Material*> byId(materials.size() + 1, nullptr);
+    for (const auto* material : materials)
+    {
+        if (!material || material->materialID <= 0 || static_cast<size_t>(material->materialID) >= byId.size() ||
+            byId[material->materialID])
+            return fail("material_ids");
+        byId[material->materialID] = material;
+    }
+    gbufferIdentityMap.assign(count, {});
+    gbufferIdentityWidth = width;
+    gbufferIdentityHeight = height;
+    uint64_t identified = 0, ambiguous = 0, background = 0, unidentified = 0, fragments = 0;
+    std::string row;
+    row.reserve(static_cast<size_t>(width) * 29);
+    for (unsigned y = 0; y < height; ++y)
+    {
+        row.clear();
+        for (unsigned x = 0; x < width; ++x)
+        {
+            const size_t p = static_cast<size_t>(y) * width + x;
+            uint32_t id[4] {}, depthBits = 0;
+            float countValue[4] {};
+            memcpy(id, &idBytes[p * 16], sizeof(id));
+            memcpy(countValue, &countBytes[p * 16], sizeof(countValue));
+            memcpy(&depthBits, &depthBytes[p * 4], sizeof(depthBits));
+            if (!(countValue[0] >= 0.f) || countValue[0] != std::floor(countValue[0]) || countValue[0] > 65535.f ||
+                countValue[1] != 0.f || countValue[2] != 0.f || countValue[3] != 0.f)
+                return fail("count_value");
+            const uint32_t n = static_cast<uint32_t>(countValue[0]);
+            if ((id[3] == 1u) != (n != 0) || (id[3] != 0u && id[3] != 1u))
+                return fail("count_identity_disagree");
+            GBufferIdentityPixel pixel { 'U', 0, 0, 0, n };
+            if (n != 0)
+            {
+                if (id[2] < 1 || id[2] > draws.size() || draws[id[2] - 1].materialId != id[0] || id[0] >= byId.size() ||
+                    !byId[id[0]] || id[1] >= draws[id[2] - 1].indexCount / 3)
+                    return fail("identity_draw_mapping");
+                pixel.material = id[0];
+                pixel.primitive = id[1];
+                pixel.hash = drawHashes[id[2] - 1];
+                pixel.kind = n == 1 ? 'I' : 'A';
+                fragments += n;
+                if (n == 1) ++identified; else ++ambiguous;
+            }
+            else if ((depthBits & 0x00ffffffu) == 0x00ffffffu)
+            {
+                pixel.kind = 'B';
+                ++background;
+            }
+            else
+                ++unidentified;
+            gbufferIdentityMap[p] = pixel;
+            char record[40] {};
+            if (std::snprintf(record, sizeof(record), "%c%08X%08X%08X%04X", pixel.kind, pixel.material, pixel.primitive,
+                              pixel.hash, pixel.count) != 29)
+                return fail("row_format");
+            row.append(record, 29);
+        }
+        logger().write("event=gbuffer_identity_row row=%u width=%u data=%s", y, width, row.c_str());
+    }
+    const bool sumOk = identified + ambiguous + background + unidentified == count;
+    logger().write("event=gbuffer_identity pixels=%llu identified=%llu ambiguous=%llu background=%llu unidentified=%llu "
+                   "fragments=%llu draws=%llu materials=%llu sum_ok=%u",
+                   static_cast<unsigned long long>(count), static_cast<unsigned long long>(identified),
+                   static_cast<unsigned long long>(ambiguous), static_cast<unsigned long long>(background),
+                   static_cast<unsigned long long>(unidentified), static_cast<unsigned long long>(fragments),
+                   static_cast<unsigned long long>(draws.size()), static_cast<unsigned long long>(materials.size()),
+                   sumOk ? 1u : 0u);
+    return sumOk;
+}
+
+// Compares the identity pass with the layer-0 alpha capture on the pixels where the alpha capture holds the fragment
+// the original pass kept. Ambiguous identity pixels (count > 1) are reported separately, not compared.
+void finish_gbuffer_identity_crosscheck()
+{
+    if (!sceneAlphaIdentityValid || sceneAlphaIdentity.size() != gbufferIdentityMap.size() || gbufferIdentityMap.empty())
+    {
+        logger().write("event=gbuffer_identity_error stage=crosscheck_inputs");
+        return;
+    }
+    const unsigned width = gbufferIdentityWidth, height = gbufferIdentityHeight;
+    uint64_t compared = 0, mismatches = 0, skippedAmbiguous = 0, notIdentified = 0, materialDiffers = 0, primitiveDiffers = 0, hashDiffers = 0;
+    std::string row;
+    row.reserve(static_cast<size_t>(width) * 25);
+    for (unsigned y = 0; y < height; ++y)
+    {
+        row.clear();
+        for (unsigned x = 0; x < width; ++x)
+        {
+            const size_t p = static_cast<size_t>(y) * width + x;
+            const auto& a = sceneAlphaIdentity[p];
+            const auto& g = gbufferIdentityMap[p];
+            char record[40] {};
+            if (std::snprintf(record, sizeof(record), "%c%08X%08X%08X", a.flag ? '1' : '0', a.material, a.primitive, a.hash) != 25)
+            {
+                logger().write("event=gbuffer_identity_error stage=alpha_row_format");
+                return;
+            }
+            row.append(record, 25);
+            if (!a.flag) continue;
+            if (g.kind == 'A') { ++skippedAmbiguous; continue; }
+            ++compared;
+            if (g.kind != 'I') { ++mismatches; ++notIdentified; continue; }
+            const bool m = g.material != a.material, pr = g.primitive != a.primitive, h = g.hash != a.hash;
+            if (m || pr || h) ++mismatches;
+            if (m) ++materialDiffers;
+            if (pr) ++primitiveDiffers;
+            if (h) ++hashDiffers;
+        }
+        logger().write("event=gbuffer_identity_alpha_row row=%u width=%u data=%s", y, width, row.c_str());
+    }
+    logger().write("event=gbuffer_identity_crosscheck compared=%llu mismatches=%llu skipped_ambiguous=%llu not_identified=%llu "
+                   "material_differs=%llu primitive_differs=%llu hash_differs=%llu",
+                   static_cast<unsigned long long>(compared), static_cast<unsigned long long>(mismatches),
+                   static_cast<unsigned long long>(skippedAmbiguous), static_cast<unsigned long long>(notIdentified),
+                   static_cast<unsigned long long>(materialDiffers), static_cast<unsigned long long>(primitiveDiffers),
+                   static_cast<unsigned long long>(hashDiffers));
+}
+
 static uint64_t sceneAlphaCovered[8] {};
 static bool sceneAlphaCoveredValid[8] {};
 struct SceneAlphaTieBaseline { uint64_t same, distinct, tiePixels; bool valid; };
@@ -3355,6 +3664,16 @@ void capture_scene_front_alpha(nvrhi::IDevice* device, nvrhi::ITexture* color, n
     }
     uint64_t covered = 0, below = 0, matched = 0, alphaMismatch = 0;
     uint64_t nonzeroGradient = 0, nonzeroPrimitive = 0;
+    // E1.6: layer 0 also records, for every pixel where the capture holds the fragment the original pass kept, the same
+    // (material, primitive, normalized draw hash) the identity pass reports, for the IDENTITY_CROSSCHECK.
+    std::vector<uint32_t> alphaDrawHashes;
+    if (layer == 0)
+    {
+        sceneAlphaIdentity.assign(count, {});
+        sceneAlphaIdentityValid = false;
+        if (!compute_draw_hashes(context, draws, groups, alphaDrawHashes))
+        { fail("alpha_draw_hash"); return; }
+    }
     std::string row, observationRow;
     row.reserve(static_cast<size_t>(width) * 38);
     observationRow.reserve(static_cast<size_t>(width) * 72);
@@ -3408,6 +3727,9 @@ void capture_scene_front_alpha(nvrhi::IDevice* device, nvrhi::ITexture* color, n
                 if (id == ids[p] && (candidateDepth & 0x00ffffffu) == (selectedDepth & 0x00ffffffu))
                 {
                     ++matched;
+                    if (layer == 0)
+                        sceneAlphaIdentity[p] = { true, id, static_cast<uint32_t>(observedIdentity[3]),
+                                                  alphaDrawHashes[static_cast<size_t>(observedDraw[0]) - 1] };
                     if (std::abs(value[1] - reference.selectedOpacity[p]) > 0.002f) ++alphaMismatch;
                 }
             }
@@ -3444,6 +3766,8 @@ void capture_scene_front_alpha(nvrhi::IDevice* device, nvrhi::ITexture* color, n
         logger().write("event=scene_alpha_observation_row layer=%u row=%u width=%u data=%s",
                        layer, y, width, observationRow.c_str());
     }
+    if (layer == 0)
+        sceneAlphaIdentityValid = true;
     if (layer < 8)
     {
         sceneAlphaCovered[layer] = covered;
@@ -3607,6 +3931,88 @@ bool capture_scene_alpha_limit(nvrhi::IDevice* device, nvrhi::ITexture* counts, 
                    "remaining_opacity_ge_half=%llu extra_opacity_ge_half=%llu pixels=%llu",
                    layers, static_cast<unsigned long long>(remainingPixels), static_cast<unsigned long long>(extraFragments),
                    static_cast<unsigned long long>(remainingHalfPixels), static_cast<unsigned long long>(extraHalfFragments),
+                   static_cast<unsigned long long>(count));
+    return true;
+}
+
+bool capture_scene_opaque_depth(nvrhi::IDevice* device, nvrhi::ITexture* depth, unsigned width, unsigned height,
+                                bool ceilingOn)
+{
+    const size_t count = static_cast<size_t>(width) * height;
+    auto* context = device ? static_cast<ID3D11DeviceContext*>(device->getNativeObject(nvrhi::ObjectTypes::D3D11_DeviceContext)) : nullptr;
+    Stats stats;
+    std::vector<uint8_t> bytes;
+    if (!context || !depth || !sample_texture(context, native(depth), true, width, height, 0, 0,
+                                              "scene_opaque_ceiling_depth", stats, &bytes) || bytes.size() != count * 4)
+    {
+        logger().write("event=scene_opaque_depth_result status=error stage=readback ceiling=%s view=%s", ceilingOn ? "on" : "off",
+                       scene_reverse_view_enabled() ? "reverse" : "forward");
+        return false;
+    }
+    uint64_t opaquePixels = 0;
+    for (unsigned y = 0; y < height; ++y)
+    {
+        std::string row;
+        row.reserve(static_cast<size_t>(width) * 6);
+        for (unsigned x = 0; x < width; ++x)
+        {
+            uint32_t bits = 0;
+            memcpy(&bits, &bytes[(static_cast<size_t>(y) * width + x) * 4], sizeof(bits));
+            bits &= 0x00ffffffu;
+            if (bits != 0x00ffffffu) ++opaquePixels;
+            char cell[8];
+            snprintf(cell, sizeof(cell), "%06X", bits);
+            row += cell;
+        }
+        logger().write("event=scene_opaque_depth_row row=%u width=%u data=%s", y, width, row.c_str());
+    }
+    logger().write("event=scene_opaque_depth_result status=pass ceiling=%s view=%s pixels=%llu opaque_pixels=%llu",
+                   ceilingOn ? "on" : "off", scene_reverse_view_enabled() ? "reverse" : "forward",
+                   static_cast<unsigned long long>(count), static_cast<unsigned long long>(opaquePixels));
+    return true;
+}
+
+// E1.5: same population as capture_scene_alpha_limit (fragments deeper than the 8th layer) restricted to fragments that are
+// not strictly behind the opaque ceiling. Rows are logged only for pixels with at least one visible fragment.
+bool capture_scene_alpha_limit_visible(nvrhi::IDevice* device, nvrhi::ITexture* counts, unsigned width, unsigned height,
+                                       unsigned layers, bool ceilingOn)
+{
+    auto fail = [layers, ceilingOn](const char* stage) {
+        logger().write("event=scene_alpha_limit_visible_result layers=%u status=error stage=%s ceiling=%s",
+                       layers, stage, ceilingOn ? "on" : "off");
+        return false;
+    };
+    const size_t count = static_cast<size_t>(width) * height;
+    if (!device || !counts)
+        return fail("arguments");
+    auto* context = static_cast<ID3D11DeviceContext*>(device->getNativeObject(nvrhi::ObjectTypes::D3D11_DeviceContext));
+    ColorStats stats;
+    std::vector<uint8_t> pixels;
+    if (!sample_color(context, native(counts), width, height, 0, 0, "scene_alpha_limit_visible", stats, &pixels, false) ||
+        stats.nonfinite != 0 || pixels.size() != count * 16)
+        return fail("readback");
+    uint64_t visiblePixels = 0, visibleFragments = 0, visibleHalfPixels = 0;
+    for (size_t p = 0; p < count; ++p)
+    {
+        float value[4] {};
+        memcpy(value, &pixels[p * 16], sizeof(value));
+        if (value[0] < 0.f || value[1] < 0.f || value[0] != std::floor(value[0]) ||
+            value[1] != std::floor(value[1]) || value[1] > value[0])
+            return fail("count_value");
+        const uint64_t all = static_cast<uint64_t>(value[0]), half = static_cast<uint64_t>(value[1]);
+        if (all == 0)
+            continue;
+        ++visiblePixels;
+        visibleFragments += all;
+        if (half != 0) ++visibleHalfPixels;
+        logger().write("event=scene_alpha_limit_visible_pixel x=%u y=%u visible_fragments=%llu visible_opacity_ge_half=%llu",
+                       static_cast<unsigned>(p % width), static_cast<unsigned>(p / width),
+                       static_cast<unsigned long long>(all), static_cast<unsigned long long>(half));
+    }
+    logger().write("event=scene_alpha_limit_visible_result layers=%u status=pass ceiling=%s limit_visible=%llu "
+                   "visible_fragments=%llu visible_opacity_ge_half_pixels=%llu pixels=%llu",
+                   layers, ceilingOn ? "on" : "off", static_cast<unsigned long long>(visiblePixels),
+                   static_cast<unsigned long long>(visibleFragments), static_cast<unsigned long long>(visibleHalfPixels),
                    static_cast<unsigned long long>(count));
     return true;
 }

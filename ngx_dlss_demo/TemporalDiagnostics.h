@@ -72,6 +72,27 @@ namespace temporal_diagnostics
                                    unsigned layers);
     void capture_scene_no_alpha_coverage(nvrhi::IDevice* device, nvrhi::ITexture* depth,
                                          unsigned width, unsigned height);
+    // E1.5: OPTISCALER_DEMO_SCENE_OPAQUE_CEILING (unset or 1 = on; 0 = control, nothing drawn so the ceiling is far).
+    bool scene_opaque_ceiling_enabled();
+    // E1.5: OPTISCALER_DEMO_SCENE_REVERSE_VIEW=1 (diagnostic): camera looks the opposite way from the same position.
+    bool scene_reverse_view_enabled();
+    // E1.6: OPTISCALER_DEMO_GBUFFER_IDENTITY (unset or 1 = identity pass on; 0 = off, only the hash controls run).
+    bool gbuffer_identity_enabled();
+    bool log_gbuffer_identity_hash(nvrhi::IDevice* device, nvrhi::ITexture* diffuse, nvrhi::ITexture* depth,
+                                   unsigned width, unsigned height, const char* stage, bool identityOn);
+    bool capture_gbuffer_identity(nvrhi::IDevice* device, nvrhi::ITexture* identity, nvrhi::ITexture* counts,
+                                  nvrhi::ITexture* depth, const std::vector<SceneAlphaDraw>& draws,
+                                  const std::vector<const donut::engine::BufferGroup*>& groups,
+                                  unsigned width, unsigned height,
+                                  const std::vector<donut::engine::Material*>& materials);
+    // Needs capture_scene_front_alpha(layer 0) and capture_gbuffer_identity to have run in the same frame.
+    void finish_gbuffer_identity_crosscheck();
+    // Logs event=scene_opaque_depth_result (opaque pixels = D24 depth below far).
+    bool capture_scene_opaque_depth(nvrhi::IDevice* device, nvrhi::ITexture* depth, unsigned width, unsigned height,
+                                    bool ceilingOn);
+    // counts: RGBA32F additive target of main_deeper_visible (R = visible deeper fragments, G = with opacity >= 0.5).
+    bool capture_scene_alpha_limit_visible(nvrhi::IDevice* device, nvrhi::ITexture* counts, unsigned width, unsigned height,
+                                           unsigned layers, bool ceilingOn);
     void capture_scene_material_map(nvrhi::IDevice* device, nvrhi::ITexture* texture, unsigned map,
                                     unsigned width, unsigned height, unsigned x, unsigned y, unsigned maps);
     bool capture_scene_normals(nvrhi::IDevice* device, nvrhi::ITexture* normals, nvrhi::ITexture* diffuse,

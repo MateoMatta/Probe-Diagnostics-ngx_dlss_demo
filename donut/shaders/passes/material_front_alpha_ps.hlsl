@@ -72,3 +72,23 @@ float4 main_deeper(in float4 position : SV_Position, in SceneVertex vertex, in u
     SurfaceParams surface = EvaluateSceneMaterial(vertex);
     return float4(1, surface.opacity >= 0.5 ? 1 : 0, 0, 0);
 }
+
+// E1.5: opaque-ceiling variant of main_deeper. t_OpaqueDepth is the D24 depth of the opaque (non-alpha-tested) geometry
+// (cleared to 1.0 where nothing opaque was drawn, and entirely 1.0 in the control run with the ceiling disabled).
+// A fragment deeper than the 8th layer is counted only if it is NOT strictly behind the opaque surface:
+// currentDepth > opaqueDepth is occluded; an exact tie with the opaque depth is counted as visible (conservative).
+// Additive blend: R = visible deeper fragments, G = visible deeper fragments with opacity >= 0.5.
+Texture2D<float> t_OpaqueDepth : register(t8 DESCRIPTOR_SET_1);
+
+float4 main_deeper_visible(in float4 position : SV_Position, in SceneVertex vertex, in uint primitive : SV_PrimitiveID) : SV_Target0
+{
+    uint currentDepth = uint(round(saturate(position.z) * 16777215.0));
+    uint previousDepth = uint(round(t_PreviousDepth.Load(int3(position.xy, 0)) * 16777215.0));
+    if (currentDepth <= previousDepth)
+        discard;
+    uint opaqueDepth = uint(round(t_OpaqueDepth.Load(int3(position.xy, 0)) * 16777215.0));
+    if (currentDepth > opaqueDepth)
+        discard;
+    SurfaceParams surface = EvaluateSceneMaterial(vertex);
+    return float4(1, surface.opacity >= 0.5 ? 1 : 0, 0, 0);
+}
