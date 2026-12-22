@@ -249,6 +249,7 @@
             $totalTargets = 0
             $targetLines = 0
             $callbackCount = $null
+            $hostBinds = @{}   # present_counter -> host bind_targets lines (add-on window binds are logged as another event)
             foreach ($line in $addon) {
                 if ($line -match 'event=(bind_targets|bound_view) error=') {
                     throw "$($case.Name): binding inspection error: $line"
@@ -258,6 +259,8 @@
                     if ($seen.ContainsKey($seq)) { throw "$($case.Name): duplicate bind sequence $seq" }
                     $seen[$seq] = [long]$Matches[2]
                     $totalTargets += [long]$Matches[2]
+                    $counter = [regex]::Match($line, ' present_counter=(\d+) ')   # [regex] keeps $Matches intact
+                    if ($counter.Success) { $presentIndex = [int]$counter.Groups[1].Value; $hostBinds[$presentIndex] = 1 + [int]$hostBinds[$presentIndex] }
                     if ($Matches[3] -notmatch '^0+$') { $expectedViews["${seq}:depth:0"] = $Matches[3].TrimStart('0').ToUpperInvariant() }
                 }
                 elseif ($line -match 'event=bind_target sequence=(\d+) index=(\d+) view=0x([0-9A-Fa-f]+)') {
@@ -322,4 +325,37 @@
             if ($matchingSequences.Count -eq 0) { throw "$($case.Name): G-buffer resources not observed together in expected target slots" }
             Write-Output "GBUFFER frame=120 roles=4 matched_sequences=$($matchingSequences.Count) scope=target_bindings"
             Write-Output "TARGET_BINDINGS callbacks=$callbackCount target_slots=$targetLines views=$($observedViews.Count) gaps=0"
+            # E1.11c: with the add-on evaluation active, no application-side binding (outside the add-on window) may reference a
+            # resource the add-on owns (its output texture or the sentinels).
+            if ($AddonUpscaleActive) {
+                $owned = @{}
+                foreach ($line in $addon) {
+                    if ($line -match 'event=addon_upscale_trivial frame=\d+ addon_output=0x([0-9A-F]+) ') { $owned[$Matches[1].TrimStart('0')] = $true }
+                    elseif ($line -match 'event=addon_upscale_sentinel counter=\d+ resources=(\S+)$') { foreach ($r in $Matches[1] -split ',') { $owned[$r.Substring(2).TrimStart('0')] = $true } }
+                }
+                if ($owned.Count -eq 0) { throw "$($case.Name): no add-on owned resource logged (nothing to check the bindings against)" }
+                $hostViews = 0
+                foreach ($line in $addon) {
+                    if ($line -match 'event=bound_view sequence=(\d+) .* resource=0x([0-9A-Fa-f]+) ') {
+                        ++$hostViews
+                        if ($owned.ContainsKey($Matches[2].TrimStart('0').ToUpperInvariant())) { throw "$($case.Name): add-on resource 0x$($Matches[2]) bound outside the add-on window (sequence $($Matches[1]))" }
+                    }
+                }
+                $window = @($addon | Where-Object { $_ -match 'event=addon_upscale_window_bind\b' }).Count
+                if ($window -lt 1) { throw "$($case.Name): no add-on window binding recorded with the evaluation active" }
+                # The view check above can hardly fail (the add-on output has no RTV/DSV bind flag), so the host bind COUNT per present
+                # must also be what this case logs without the evaluation. Figures specific to this scene and demo, taken from the
+                # inactive runs of 2026-12-21 (27 all-target-bindings logs, among them 163428, 181201, 183831, 195928: 23 binds in
+                # every present from 3 on; present 2 is 23 except in 085004). The startup presents 0..2 split the same work
+                # differently from run to run and their sum is one of three values, also without the evaluation: 639 (181201,
+                # 183831, 195928), 657 (015427, 155446), 621 (085004). A difference of exactly 18 at startup therefore passes.
+                $lastPresent = [int](@($hostBinds.Keys) | Measure-Object -Maximum).Maximum
+                if ($lastPresent -lt 3) { throw "$($case.Name): too few presents to compare the host bind counts ($lastPresent)" }
+                $startup = [int]$hostBinds[0] + [int]$hostBinds[1] + [int]$hostBinds[2]
+                if (@(621, 639, 657) -notcontains $startup) { throw "$($case.Name): host bind_targets in presents 0..2 = $startup, expected 621, 639 or 657 as without the evaluation" }
+                for ($present = 3; $present -le $lastPresent; ++$present) {
+                    if ([int]$hostBinds[$present] -ne 23) { throw "$($case.Name): host bind_targets in present $present = $([int]$hostBinds[$present]), expected 23 as without the evaluation" }
+                }
+                Write-Output "TARGET_BINDINGS_WINDOW host_callbacks=$callbackCount window_callbacks=$window host_views=$hostViews addon_resources=$($owned.Count) addon_resources_on_host=0 startup_host_binds=$startup host_binds_per_present=23 presents_checked=$($lastPresent - 2)"
+            }
         }

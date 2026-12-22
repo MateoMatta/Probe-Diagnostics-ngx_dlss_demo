@@ -102,6 +102,10 @@ param(
     # upscale variable is left unset (core init stays on), so the add-on logs no addon_upscale_* line and the case must FAIL.
     [switch]$AddonUpscaleCreateOnly,
     [switch]$AddonUpscaleCreateOff,
+    # E1.11c (only with -AddonUpscaleCreateOnly): -AddonUpscaleCreateControl = same cycles and sampling without creating any feature
+    # (what the host alone does); -AddonUpscaleCreateLeak = the add-on leaks one handle every 10 cycles (the case must FAIL).
+    [switch]$AddonUpscaleCreateControl,
+    [switch]$AddonUpscaleCreateLeak,
     # E1.11b: -AddonUpscaleEvalOnly runs one DLSS case ('upscale-eval') with the observer, the core init and OPTISCALER_ADDON_UPSCALE_EVAL=1:
     # after every evaluate of the demo the add-on evaluates its own FSR 2.2 DX11 feature into a texture it owns (never presented), measures
     # sampled frames and runs a constant-input control. -AddonUpscaleEvalOff = negative control: that variable is left unset, so the case must FAIL.
@@ -111,6 +115,15 @@ param(
     # init and upscale evaluate variables, turns the "zero events" checks of those three into positive checks of the evaluation, and follows
     # feature recreations. The contrast/DLSS discrimination rule is only applied by -AddonUpscaleEvalOnly (calibrated on that scene).
     [switch]$AddonUpscaleActive,
+    # E1.11c: modifiers of the add-on evaluation (need -AddonUpscaleEvalOnly or -AddonUpscaleActive). -AddonUpscaleStateSentinel enters
+    # every probed section (creation, sampled evaluate, control, release) with add-on sentinel objects bound, including state the core
+    # disturbs and does not restore; -AddonUpscaleStateNoRestore = negative control: the add-on's work is not isolated from the caller's
+    # context state, so with the sentinels the case must FAIL (without them nothing visible changes in this demo).
+    # -AddonUpscaleInjectFailure fail|throw makes evaluate 240 fail / throw inside the isolated section (the case must FAIL; the
+    # addon_upscale_state lines still show the state restored).
+    [switch]$AddonUpscaleStateSentinel,
+    [switch]$AddonUpscaleStateNoRestore,
+    [ValidateSet('', 'fail', 'throw')][string]$AddonUpscaleInjectFailure = '',
     # E1.7a: RenderDoc capture of the original G-buffer frame WITHOUT ReShade (see the -RenderDocCaptureOnly block). -RenderDocFrame
     # is the frame to capture (default 120; a frame that is never reached makes the run FAIL). NGX/DLSS does not start under
     # RenderDoc (E1.7a evidence: aa_fallback at frame 1), so the default is -RenderDocAaMode temporal at -RenderDocWidth x

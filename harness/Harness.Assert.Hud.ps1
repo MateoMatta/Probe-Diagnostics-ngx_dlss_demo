@@ -142,6 +142,61 @@ function Assert-AddonCoreInit($addon, $caseDirectory, $caseName, $AllowedCoreErr
 # Checks: exactly one route line (init_result=1, hooks_before=0), exactly one negative-control line (result=error control=zero_output, no crash),
 # exactly one result=ok line (backend=fsr22 cycles=100 hooks_installed=0 render=320x180 display=640x360) with handles_after == handles_before,
 # no other addon_upscale_create / addon_upscale_cycle line (a failed cycle or an unexpected error would show up as one), order route < control < ok.
+# E1.11c upscale-create handle rule, per object type (census lines). Evidence (runs of 2026-12-21, with and without feature creation):
+# the NVIDIA D3D11 driver grows its worker threads at any time (start address in nvwgf2umx.dll), each with one Semaphore and one Timer,
+# and Windows adds one IoCompletion and ends one non-driver thread around cycle 45. Each of the samples UpscaleCensusCheckCycles must
+# equal the cycle UpscaleCensusBaseCycle per type, after subtracting the driver threads from Thread, Semaphore and Timer, except the
+# named host exceptions. Only Thread handles are proven per handle (their start module); Semaphore and Timer are subtracted in
+# lockstep with them. Returns the census facts; throws on a leak.
+function Test-UpscaleHandleCensus($all, $after, $caseName) {
+    $start = @($all | Where-Object { $_ -match '\bevent=addon_upscale_census_start\b' })
+    if ($start.Count -ne 1 -or $start[0] -notmatch '\bevent=addon_upscale_census_start result=ok snapshots=50 handles_before=(\d+) handles_after=(\d+)$') { throw "${caseName}: expected one successful addon_upscale_census_start, saw $($start.Count): $($start -join ' | ')" }
+    if ([int]$Matches[1] -ne [int]$Matches[2]) { throw "${caseName}: the census snapshot itself changes the handle count ($($Matches[1]) to $($Matches[2]) over 50 snapshots)" }
+    $census = @{}; $badSum = @()
+    foreach ($line in $all) {
+        if ($line -notmatch '\bevent=addon_upscale_census cycle=(\d+) handles=(\d+) threads=\d+ modules=\d+ types=(\S+) thread_owners=(\S+)$') { continue }
+        $cycle = [int]$Matches[1]; $total = [int]$Matches[2]; $typeText = $Matches[3]; $ownerText = $Matches[4]
+        $types = @{}; $sum = 0
+        foreach ($pair in $typeText -split ',') { if ($pair -notmatch '^(.+):(\d+)$') { throw "${caseName}: malformed census type '$pair'" }; $types[$Matches[1]] = [int]$Matches[2]; $sum += [int]$Matches[2] }
+        if ($sum -ne $total) { $badSum += "cycle ${cycle}: types add up to $sum, not handles=$total" }
+        $driver = 0
+        foreach ($pair in $ownerText -split ',') { if ($pair -match '^(.+):(\d+)$' -and $script:UpscaleDriverModules -contains $Matches[1]) { $driver += [int]$Matches[2] } }
+        if ($census.ContainsKey($cycle)) { throw "${caseName}: two census lines for cycle $cycle" }
+        $census[$cycle] = [pscustomobject]@{ Total = $total; Types = $types; Driver = $driver }
+    }
+    if ($census.Count -ne 100 -or @(1..100 | Where-Object { -not $census.ContainsKey($_) }).Count) { throw "${caseName}: expected census lines for cycles 1..100, saw $($census.Count)" }
+    $base = $census[$script:UpscaleCensusBaseCycle]
+    $driverDelta = 0; $exceptions = @()
+    foreach ($cycle in $script:UpscaleCensusCheckCycles) {
+        $now = $census[$cycle]; $driverDelta = $now.Driver - $base.Driver; $exceptions = @(); $bad = @()
+        foreach ($type in @(@($base.Types.Keys) + @($now.Types.Keys) | Sort-Object -Unique)) {
+            $delta = [int]$now.Types[$type] - [int]$base.Types[$type]
+            if ($script:UpscaleDriverTypes -contains $type) { $delta -= $driverDelta }
+            if ($delta -eq 0) { continue }
+            $range = $script:UpscaleHostExceptions[$type]
+            if ($range -and $delta -ge $range[0] -and $delta -le $range[1]) { $exceptions += "${type}:$delta" }
+            else { $bad += "${type}:$delta" }
+        }
+        if ($bad.Count) { throw "${caseName}: handle leak: cycle $cycle against cycle $($script:UpscaleCensusBaseCycle): $($bad -join ',') (driver threads $driverDelta already subtracted)" }
+    }
+    # Growth over time: the per-type check subtracts the driver threads, so it cannot see the add-on path making the driver start one
+    # thread per cycle. Count the separate increases between consecutive samples after the base cycle.
+    $growth = @{ 'driver threads' = { param($c) $c.Driver }; 'ALPC_Port' = { param($c) [int]$c.Types['ALPC_Port'] } }
+    $stepCounts = @{}
+    foreach ($name in $growth.Keys) {
+        $read = $growth[$name]
+        $steps = @(($script:UpscaleCensusBaseCycle + 1)..100 | Where-Object { (& $read $census[$_]) -gt (& $read $census[$_ - 1]) })
+        if ($steps.Count -gt $script:UpscaleMaxGrowthSteps) { throw "${caseName}: handle leak: $name grew in $($steps.Count) separate steps after cycle $($script:UpscaleCensusBaseCycle) (cycles $($steps -join ',')); at most $($script:UpscaleMaxGrowthSteps) accepted" }
+        $stepCounts[$name] = $steps.Count
+    }
+    $first, $middle, $last = $script:UpscaleCensusCheckCycles
+    if ($census[$middle].Driver -gt $census[$first].Driver -and $census[$last].Driver -gt $census[$middle].Driver) { throw "${caseName}: handle leak: driver threads grew in both intervals $first->$middle and $middle->$last ($($census[$first].Driver), $($census[$middle].Driver), $($census[$last].Driver))" }
+    if ($badSum.Count) { throw "${caseName}: census $($badSum[0])" }
+    if ([math]::Abs($after - $census[100].Total) -gt $script:UpscaleHandleTransient) { throw "${caseName}: handles_after=$after is not within $($script:UpscaleHandleTransient) of the census total $($census[100].Total) at cycle 100" }
+    $exceptionText = if ($exceptions.Count) { $exceptions -join ',' } else { 'none' }
+    return [pscustomobject]@{ DriverDelta = $driverDelta; Exceptions = $exceptionText; DriverSteps = $stepCounts['driver threads'] }
+}
+
 function Assert-AddonUpscaleCreate($addon, $caseName) {
     if ($null -eq $addon) { throw "${caseName}: no add-on log" }
     $all = @($addon)
@@ -164,18 +219,30 @@ function Assert-AddonUpscaleCreate($addon, $caseName) {
     $before = [int]$Matches[1]; $after = [int]$Matches[2]; $init = [int]$Matches[3]; $cycle1 = [int]$Matches[4]; $privBefore = [long]$Matches[5]; $privAfter = [long]$Matches[6]; $elapsed = [long]$Matches[7]
     if ($before -le 0 -or $after -le 0) { throw "${caseName}: handle counts are trivial (before=$before after=$after)" }
     # handles_before is the steady-state count after the one-time warm-up (cycles 1..30; growth was last seen between cycle 2 and cycle 20 in six earlier runs); the warm-up growth itself is reported, not hidden.
-    if ($after -ne $before) { throw "${caseName}: handles_after=$after differs from handles_before=$before over the create/release cycles 30..100 (handles_init=$init handles_cycle1=$cycle1)" }
-    # The series (cycles 1,2,5,10,20..100) must be flat after the warm-up (a host thread may hold a transient handle: tolerance 4 on single samples, not on the endpoints).
-    $series = @($all | Where-Object { $_ -match '\bevent=addon_upscale_handles cycle=(\d+) handles=(\d+)$' } | ForEach-Object { [void]($_ -match 'cycle=(\d+) handles=(\d+)$'); [pscustomobject]@{ Cycle = [int]$Matches[1]; Handles = [int]$Matches[2] } })
-    if ($series.Count -lt 12) { throw "${caseName}: expected the handle series (cycles 1,2,5,10..100), saw $($series.Count) samples" }
-    foreach ($sample in @($series | Where-Object { $_.Cycle -ge 30 })) {
-        if ([math]::Abs($sample.Handles - $before) -gt 4) { throw "${caseName}: handle count at cycle $($sample.Cycle) is $($sample.Handles), steady-state baseline is $before (tolerance 4 per sample)" }
-    }
+    $mode = if ($AddonUpscaleCreateControl) { 'control' } elseif ($AddonUpscaleCreateLeak) { 'leak' } else { 'normal' }
+    $modeLine = @($all | Where-Object { $_ -match '\bevent=addon_upscale_census_mode\b' })
+    if ($modeLine.Count -ne 1 -or $modeLine[0] -notmatch "\bevent=addon_upscale_census_mode mode=$mode$") { throw "${caseName}: expected addon_upscale_census_mode mode=$mode, saw $($modeLine -join ' | ')" }
+    $leak = Test-UpscaleHandleCensus $all $after $caseName
     $addonArray = @($addon)
     $routeIndex = [array]::IndexOf($addonArray, $route[0]); $controlIndex = [array]::IndexOf($addonArray, $control[0]); $mainIndex = [array]::IndexOf($addonArray, $main[0])
     if ($routeIndex -lt 0 -or $controlIndex -le $routeIndex -or $mainIndex -le $controlIndex) { throw "${caseName}: addon_upscale lines are not ordered route < control < ok" }
-    Write-Output "ADDON_UPSCALE_CREATE case=$caseName backend=fsr22 cycles=100 handles_before=$before handles_after=$after handles_init=$init handles_cycle1=$cycle1 warmup_cycles=30 hooks_installed=0 control_zero_output=error private_kb_before=$privBefore private_kb_after=$privAfter elapsed_ms=$elapsed status=pass"
+    Write-Output "ADDON_UPSCALE_CREATE case=$caseName backend=fsr22 cycles=100 handles_before=$before handles_after=$after handles_init=$init handles_cycle1=$cycle1 mode=$mode excluded_driver=$($script:UpscaleDriverModules -join ',')($($script:UpscaleDriverTypes -join ',')) driver_threads_delta=$($leak.DriverDelta) driver_growth_steps=$($leak.DriverSteps) host_exceptions=$($leak.Exceptions) warmup_cycles=30 hooks_installed=0 control_zero_output=error private_kb_before=$privBefore private_kb_after=$privAfter elapsed_ms=$elapsed status=pass"
 }
+
+# E1.11c upscale-create handle census rule (see Test-UpscaleHandleCensus).
+$script:UpscaleCensusBaseCycle = 30            # no change other than the driver's and the host's was seen after cycle 14 (6 runs)
+$script:UpscaleCensusCheckCycles = @(80, 90, 100)
+$script:UpscaleDriverModules = @('nvwgf2umx.dll')
+$script:UpscaleDriverTypes = @('Thread', 'Semaphore', 'Timer')
+# type = @(lowest, highest) allowed difference; each was also seen with no feature created (control runs) or is a release by the host.
+$script:UpscaleHostExceptions = @{ 'IoCompletion' = @(0, 1); 'Thread' = @(-2, 0); 'ALPC_Port' = @(-8, 0) }
+$script:UpscaleHandleTransient = 4
+# Legitimate driver growth is a one-off step. All censuses of 2026-12-21 (including the runs with no feature): steps at cycles 1, 2,
+# 4, 5, 11, 15 and, inside the window 31..100, never more than one step per run (cen2 191955, cycle 68); ALPC_Port never increased
+# there. Two steps are accepted as margin, and growth in both check intervals (80->90, 90->100) is a leak. A leak that grows at most
+# twice in the window (for example every 30 cycles or slower) still passes; so does an ALPC_Port leak that host releases cancel
+# within the same sample.
+$script:UpscaleMaxGrowthSteps = 2
 
 # E1.11b thresholds. All values are on the mapping x/(1+x) of the linear images (mean absolute difference per channel).
 # bilinear_mad bounds are sanity bounds only: above the minimum the output is not the plain bilinear upscale within rounding, below the
@@ -196,6 +263,22 @@ $script:UpscaleControlExpectedMean = @(0.333333, 0.2, 0.428571)   # 0.5/1.5, 0.2
 $script:UpscaleControlMeanTolerance = 0.01
 $script:UpscaleMinDistinctValues = 8
 $script:UpscaleFollowSampleAfter = 30
+# E1.11c: state groups the sentinels must hold before a probed section (names of AddonD3D11State::Capture).
+$script:UpscaleSentinelGroups = @('ia_layout', 'ia_vb', 'ia_ib', 'ia_topology', 'vs', 'ps', 'cs', 'cs_uav', 'so_target', 'rs_state', 'viewport',
+    'scissor', 'om_rtv', 'om_dsv', 'om_uav', 'blend', 'depth_state', 'predication') +
+    @(foreach ($stage in 'vs', 'hs', 'ds', 'gs', 'ps', 'cs') { foreach ($kind in 'srv', 'sampler', 'cb', 'cb_range') { "${stage}_$kind" } })
+# E1.11c: a case without DLSS run with -AddonUpscaleActive: the evaluation is enabled but must not have done anything.
+function Assert-AddonUpscaleIdle($addon, $caseName) {
+    if ($null -eq $addon) { throw "${caseName}: no add-on log" }
+    $lines = @($addon | Where-Object { $_ -match '\bevent=addon_upscale' })
+    $mode = @($lines | Where-Object { $_ -match '\bevent=addon_upscale_eval_mode mode=enabled ' })
+    if ($mode.Count -ne 1) { throw "${caseName}: expected exactly one addon_upscale_eval_mode line, saw $($mode.Count) (OPTISCALER_ADDON_UPSCALE_EVAL unset?)" }
+    $summary = @($lines | Where-Object { $_ -match '\bevent=addon_upscale_eval_summary evaluates=0 succeeded=0 failures=0 samples=0 control_done=0 features_created=0 releases=0 ' })
+    $window = @($lines | Where-Object { $_ -match '\bevent=addon_upscale_window_summary windows=0 bind_targets=0$' })
+    if ($summary.Count -ne 1 -or $window.Count -ne 1 -or $lines.Count -ne 3) { throw "${caseName}: the evaluation did not stay idle in a case without DLSS ($($lines.Count) addon_upscale lines, idle summary=$($summary.Count), idle window summary=$($window.Count))" }
+    Write-Output "ADDON_UPSCALE_IDLE case=$caseName evaluates=0 windows=0 status=pass"
+}
+
 function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     $strict = $caseName -eq 'upscale-eval'
     if ($null -eq $addon) { throw "${caseName}: no add-on log" }
@@ -212,11 +295,17 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     if ($create.Count -lt 1) { throw "${caseName}: no addon_upscale_eval_create line" }
     $features = @()
     foreach ($line in $create) {
-        if ($line -notmatch '\bevent=addon_upscale_eval_create result=ok frame=(\d+) backend=fsr22 route=ngx_in_process render=(\d+x\d+) output=(\d+x\d+) format=10 create_flags=0x([0-9A-F]+) flags_source=eval_param_block hdr=([01]) depth_inverted=([01]) auto_exposure=([01]) low_res_mv=([01]) jittered_mv=([01]) exposure_texture=1 handles_before=(\d+)$') {
+        if ($line -notmatch '\bevent=addon_upscale_eval_create result=ok frame=(\d+) backend=fsr22 route=ngx_in_process render=(\d+x\d+) output=(\d+x\d+) format=(10|28) create_flags=0x([0-9A-F]+) flags_source=eval_param_block hdr=([01]) depth_inverted=([01]) auto_exposure=([01]) low_res_mv=([01]) jittered_mv=([01]) exposure_texture=1 handles_before=(\d+)$') {
             throw "${caseName}: invalid addon_upscale_eval_create (result=ok backend=fsr22 flags from the parameter block): $line"
         }
-        $features += [pscustomobject]@{ Frame = [int]$Matches[1]; Render = $Matches[2]; Output = $Matches[3]; Flags = [Convert]::ToInt32($Matches[4], 16); Effective = @([int]$Matches[5], [int]$Matches[6], [int]$Matches[7], [int]$Matches[8], [int]$Matches[9]) }
+        $features += [pscustomobject]@{ Frame = [int]$Matches[1]; Render = $Matches[2]; Output = $Matches[3]; Format = [int]$Matches[4]; Flags = [Convert]::ToInt32($Matches[5], 16); Effective = @([int]$Matches[6], [int]$Matches[7], [int]$Matches[8], [int]$Matches[9], [int]$Matches[10]) }
     }
+    # E1.11c: the quality metrics exist only for format 10 (R16G16B16A16_FLOAT). Format 28 (R8G8B8A8_UNORM) is accepted only under
+    # -AddonUpscaleActive and never in upscale-eval: everything else is asserted and the quality is declared not measured.
+    $format = $features[0].Format
+    if (@($features | Where-Object { $_.Format -ne $format }).Count) { throw "${caseName}: output format differs between creations" }
+    if ($format -ne 10 -and ($strict -or -not $AddonUpscaleActive)) { throw "${caseName}: output format=$format, the quality metrics are mandatory here (format 10)" }
+    $measured = $format -eq 10
     if ($features[0].Frame -ne 1) { throw "${caseName}: the first feature was created on frame $($features[0].Frame), expected 1" }
     $recreate = @($all | Where-Object { $_ -match '\bevent=addon_upscale_eval_recreate\b' })
     if ($recreate.Count -ne ($features.Count - 1)) { throw "${caseName}: $($recreate.Count) addon_upscale_eval_recreate lines for $($features.Count) creations" }
@@ -280,11 +369,38 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     if ($samples.Count -ne $expectedFrames.Count -or $sampleCount -ne $samples.Count) { throw "${caseName}: $($samples.Count) addon_upscale samples (summary $sampleCount) for expected frames $($expectedFrames -join ',')" }
     $trivial = @($all | Where-Object { $_ -match '\bevent=addon_upscale_trivial\b' })
     $edge = @($all | Where-Object { $_ -match '\bevent=addon_upscale_edge\b' })
-    if ($trivial.Count -ne $samples.Count -or $edge.Count -ne $samples.Count) { throw "${caseName}: $($trivial.Count) addon_upscale_trivial and $($edge.Count) addon_upscale_edge lines for $($samples.Count) samples" }
+    $metricLines = if ($measured) { $samples.Count } else { 0 }
+    if ($trivial.Count -ne $metricLines -or $edge.Count -ne $metricLines) { throw "${caseName}: $($trivial.Count) addon_upscale_trivial and $($edge.Count) addon_upscale_edge lines, expected $metricLines for $($samples.Count) samples of format $format" }
     $contrastFrames = 0; $ratioMin = [double]::MaxValue; $previousOutput = $null; $previousFrame = 0
     $madMin = [double]::MaxValue; $madMax = 0.0; $dlssMin = [double]::MaxValue; $dlssMax = 0.0; $distinctMin = [long]::MaxValue
     for ($i = 0; $i -lt $samples.Count; ++$i) {
         $line = $samples[$i]
+        if (-not $measured) {
+            if ($line -notmatch '\bevent=addon_upscale result=(\w+) frame=(\d+) backend=(\w+) feature_success=([01]) reason=(\S+) output=(\d+x\d+) format=(\d+) render=(\d+x\d+) color=0x([0-9A-F]+) depth=0x([0-9A-F]+) mv=0x([0-9A-F]+) exposure=0x([0-9A-F]+) original_result=(-?\d+) jitter=(\S+) mv_scale=(\S+) reset=(\d) pre_exposure=([-0-9.]+) frame_time_ms=([-0-9.]+) quality=not_measured quality_reason=format_28 cleared_pixels=(\d+) distinct_values=(\d+) addon_output=0x([0-9A-F]+) game_output=0x([0-9A-F]+)$') {
+                throw "${caseName}: malformed addon_upscale (quality not measured): $line"
+            }
+            $m = @($Matches[0..22]); $frame = [int]$m[2]
+            if ($frame -ne $expectedFrames[$i]) { throw "${caseName}: addon_upscale sample frame $frame, expected $($expectedFrames[$i])" }
+            if ($m[1] -ne 'ok' -or $m[3] -ne 'fsr22' -or $m[4] -ne '1' -or $m[5] -ne 'none') { throw "${caseName}: frame ${frame}: result=$($m[1]) backend=$($m[3]) feature_success=$($m[4]) reason=$($m[5])" }
+            $current = @($features | Where-Object { $_.Frame -le $frame })[-1]
+            if ($m[6] -ne $current.Output -or $m[7] -ne "$format" -or $m[8] -ne $current.Render) { throw "${caseName}: frame ${frame}: output=$($m[6]) format=$($m[7]) render=$($m[8]), expected $($current.Output), $format, $($current.Render)" }
+            $observed = $evaluates[$frame]
+            $used = @($m[9], $m[10], $m[11]); $seen = @($observed[0], $observed[2], $observed[3]); $names = @('color', 'depth', 'mv')
+            for ($k = 0; $k -lt 3; ++$k) { if ($used[$k] -ne $seen[$k]) { throw "${caseName}: frame ${frame}: $($names[$k]) pointer 0x$($used[$k]) differs from addon_ngx_evaluate 0x$($seen[$k])" } }
+            if ($m[12] -eq '0') { throw "${caseName}: frame ${frame}: no exposure texture" }
+            if ($m[13] -ne '1') { throw "${caseName}: frame ${frame}: the demo's own evaluate returned $($m[13])" }
+            $p = $params[$frame]
+            if ($m[14] -ne $p[0] -or $m[15] -ne $p[1] -or $m[16] -ne $p[2]) { throw "${caseName}: frame ${frame}: jitter/mv_scale/reset $($m[14]) / $($m[15]) / $($m[16]) differ from addon_ngx_params $($p -join ' / ')" }
+            # Written check: the output was cleared to a known colour before the evaluate.
+            if ($m[19] -ne '0' -or [long]$m[20] -lt $script:UpscaleMinDistinctValues) { throw "${caseName}: frame ${frame}: cleared_pixels=$($m[19]) distinct_values=$($m[20]) (output not fully written; minimum $($script:UpscaleMinDistinctValues) distinct)" }
+            $addonOutput = $m[21]; $gameOutput = $m[22]
+            if ($gameOutput -ne $observed[1]) { throw "${caseName}: frame ${frame}: game_output 0x$gameOutput differs from addon_ngx_evaluate output 0x$($observed[1])" }
+            if (@($observed) -contains $addonOutput) { throw "${caseName}: frame ${frame}: the add-on output 0x$addonOutput is one of the demo's resources" }
+            if ($previousOutput -and $addonOutput -ne $previousOutput -and -not @($features | Where-Object { $_.Frame -gt $previousFrame -and $_.Frame -le $frame }).Count) { throw "${caseName}: frame ${frame}: the add-on output changed (0x$previousOutput to 0x$addonOutput) without a recreation" }
+            $previousOutput = $addonOutput; $previousFrame = $frame
+            $distinctMin = [math]::Min($distinctMin, [long]$m[20])
+            continue
+        }
         if ($line -notmatch '\bevent=addon_upscale result=(\w+) frame=(\d+) backend=(\w+) feature_success=([01]) reason=(\S+) output=(\d+x\d+) format=(\d+) render=(\d+x\d+) color=0x([0-9A-F]+) depth=0x([0-9A-F]+) mv=0x([0-9A-F]+) exposure=0x([0-9A-F]+) original_result=(-?\d+) jitter=(\S+) mv_scale=(\S+) reset=(\d) pre_exposure=([-0-9.]+) frame_time_ms=([-0-9.]+) bilinear_mad=([-0-9.]+) dlss_mad=([-0-9.]+) nonfinite=(\d+) nonblack=([01]) nonblack_pixels=(\d+) sentinel_pixels=(\d+) distinct_values=(\d+) input_stddev=([-0-9.]+)$') {
             throw "${caseName}: malformed addon_upscale: $line"
         }
@@ -346,9 +462,46 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     if (-not ($stdMax -lt $script:UpscaleControlStdDevMax)) { throw "${caseName}: constant-input control std-dev $stdMax is not below $($script:UpscaleControlStdDevMax)" }
     if (-not ($meanError -lt $script:UpscaleControlMeanTolerance)) { throw "${caseName}: constant-input control mean differs from the input colour by $meanError (tolerance $($script:UpscaleControlMeanTolerance))" }
 
-    $states = @($all | Where-Object { $_ -match '\bevent=addon_upscale_state phase=(create|evaluate) frame=\d+ changed=\S+ bound_before=\S+ restore=none$' })
-    if ($states.Count -ne ($features.Count + $samples.Count)) { throw "${caseName}: expected $($features.Count + $samples.Count) addon_upscale_state lines, saw $($states.Count)" }
-    $changed = @($states | ForEach-Object { if ($_ -match ' changed=(\S+) ') { $Matches[1] } } | Sort-Object -Unique)
+    # E1.11c: every probed section (each creation, each sampled evaluate, the control, the release) reports the full context
+    # fingerprint around it: nothing may differ, with or without the sentinels.
+    $restore = if ($AddonUpscaleStateNoRestore) { 'skipped' } else { 'swap' }
+    $sentinel = if ($AddonUpscaleStateSentinel) { '1' } else { '0' }
+    $sentinelLines = @($all | Where-Object { $_ -match '\bevent=addon_upscale_sentinel\b' })
+    if ($AddonUpscaleStateSentinel) {
+        if ($sentinelLines.Count -ne 1 -or $sentinelLines[0] -notmatch '\bevent=addon_upscale_sentinel counter=7 resources=0x[0-9A-F]+(,0x[0-9A-F]+){5}$') { throw "${caseName}: expected one addon_upscale_sentinel line, saw $($sentinelLines.Count)" }
+    }
+    elseif ($sentinelLines.Count -ne 0) { throw "${caseName}: addon_upscale_sentinel logged without the sentinel mode" }
+    $states = @($all | Where-Object { $_ -match '\bevent=addon_upscale_state\b' })
+    $phases = @{ create = 0; evaluate = 0; control = 0; release = 0 }
+    $counters = @{}
+    foreach ($line in $states) {
+        if ($line -notmatch '\bevent=addon_upscale_state phase=(create|evaluate|control|release) frame=(\d+) changed=(\S+) bound_before=(\S+) restore=(swap|skipped) sentinel=([01]) host_changed=(\S+) uav_counter=(\S+) threw=([01])$') {
+            throw "${caseName}: malformed addon_upscale_state: $line"
+        }
+        $st = @($Matches[0..9])
+        if ($st[3] -ne 'none') { throw "${caseName}: context state not restored after $($st[1]) on frame $($st[2]): changed=$($st[3]) uav_counter=$($st[8])" }
+        if ($st[7] -ne 'none') { throw "${caseName}: the application's context state differs after $($st[1]) on frame $($st[2]): host_changed=$($st[7])" }
+        if ($st[5] -ne $restore -or $st[6] -ne $sentinel -or $st[9] -ne '0') { throw "${caseName}: addon_upscale_state restore=$($st[5]) sentinel=$($st[6]) threw=$($st[9]), expected $restore, $sentinel, 0" }
+        if ($AddonUpscaleStateSentinel) {
+            $bound = @($st[4] -split ',')
+            $missing = @($script:UpscaleSentinelGroups | Where-Object { $bound -notcontains $_ })
+            if ($missing.Count) { throw "${caseName}: sentinels not bound before $($st[1]) on frame $($st[2]): missing $($missing -join ',')" }
+            if ($st[8] -ne '7') { throw "${caseName}: hidden UAV counter of the sentinel is $($st[8]) after $($st[1]) on frame $($st[2]), expected 7" }
+        }
+        elseif ($st[8] -ne 'na') { throw "${caseName}: uav_counter=$($st[8]) without the sentinel mode" }
+        $phases[$st[1]]++
+    }
+    if ($phases.create -ne $features.Count -or $phases.evaluate -ne $samples.Count -or $phases.control -ne 1 -or $phases.release -ne 1) { throw "${caseName}: addon_upscale_state lines create=$($phases.create) evaluate=$($phases.evaluate) control=$($phases.control) release=$($phases.release), expected $($features.Count), $($samples.Count), 1, 1" }
+    # The add-on's own binds reach its own bind events (the context is ReShade's proxy): they are counted apart, inside the window.
+    $windowBinds = @($all | Where-Object { $_ -match '\bevent=addon_upscale_window_bind\b' })
+    $windowSummary = @($all | Where-Object { $_ -match '\bevent=addon_upscale_window_summary\b' })
+    if ($windowSummary.Count -ne 1 -or $windowSummary[0] -notmatch '\bevent=addon_upscale_window_summary windows=(\d+) bind_targets=(\d+)$') { throw "${caseName}: expected one addon_upscale_window_summary, saw $($windowSummary.Count)" }
+    $windows = [long]$Matches[1]; $windowCount = [long]$Matches[2]
+    if ($windowCount -ne $windowBinds.Count -or $windowCount -lt 1 -or $windows -lt $total) { throw "${caseName}: window binds=$($windowBinds.Count) summary bind_targets=$windowCount windows=$windows evaluates=$total" }
+    for ($k = 0; $k -lt $windowBinds.Count; ++$k) {
+        if ($windowBinds[$k] -notmatch "\bevent=addon_upscale_window_bind index=$($k + 1) target_count=\d+ depth_view=0x[0-9A-F]+$") { throw "${caseName}: malformed or out of order addon_upscale_window_bind: $($windowBinds[$k])" }
+    }
     $f = { param($v) ([double]$v).ToString('0.######', $inv) }
-    Write-Output "ADDON_UPSCALE_EVAL case=$caseName backend=fsr22 sizes=$($addonSizes -join '/') features=$($features.Count) create_flags=0x$($flags.ToString('X')) evaluates=$total failures=0 samples=$($samples.Count) bilinear_mad=$(& $f $madMin)..$(& $f $madMax) dlss_mad=$(& $f $dlssMin)..$(& $f $dlssMax) distinct_min=$distinctMin discrimination=$(if ($strict) { "contrast_frames=$contrastFrames,min_ratio=$(& $f $ratioMin),margin=$($script:UpscaleDlssMargin)" } else { 'not_applied' }) control_stddev_max=$(& $f $stdMax) control_mean_error=$(& $f $meanError) thresholds=mad($($script:UpscaleBilinearMadMin),$($script:UpscaleBilinearMadMax)),stddev<$($script:UpscaleControlStdDevMax),mean<$($script:UpscaleControlMeanTolerance) handles_before=$handlesBefore handles_after=$handlesAfter hooks_installed=0 release=destroy_swapchain state_changed=$($changed -join '/') status=pass"
+    $quality = if ($measured) { "quality=measured bilinear_mad=$(& $f $madMin)..$(& $f $madMax) dlss_mad=$(& $f $dlssMin)..$(& $f $dlssMax)" } else { "quality=not_measured quality_reason=format_$format written=checked" }
+    Write-Output "ADDON_UPSCALE_EVAL case=$caseName backend=fsr22 sizes=$($addonSizes -join '/') features=$($features.Count) create_flags=0x$($flags.ToString('X')) evaluates=$total failures=0 samples=$($samples.Count) $quality distinct_min=$distinctMin discrimination=$(if ($strict) { "contrast_frames=$contrastFrames,min_ratio=$(& $f $ratioMin),margin=$($script:UpscaleDlssMargin)" } else { 'not_applied' }) control_stddev_max=$(& $f $stdMax) control_mean_error=$(& $f $meanError) thresholds=mad($($script:UpscaleBilinearMadMin),$($script:UpscaleBilinearMadMax)),stddev<$($script:UpscaleControlStdDevMax),mean<$($script:UpscaleControlMeanTolerance) handles_before=$handlesBefore handles_after=$handlesAfter hooks_installed=0 release=destroy_swapchain state_probes=$($states.Count) state_changed=none restore=$restore sentinel=$sentinel window_binds=$windowCount status=pass"
 }

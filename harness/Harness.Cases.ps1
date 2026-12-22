@@ -3,7 +3,11 @@
 # the resulting case list is identical to the former inline tables (verified by a JSON dump of every selector before/after).
 $caseData = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'cases.psd1')
 $cases = @($caseData.Base)
+if (($AddonUpscaleCreateControl -or $AddonUpscaleCreateLeak) -and (-not $AddonUpscaleCreateOnly -or ($AddonUpscaleCreateControl -and $AddonUpscaleCreateLeak))) { throw '-AddonUpscaleCreateControl / -AddonUpscaleCreateLeak need -AddonUpscaleCreateOnly and exclude each other' }
 if ($AddonUpscaleActive -and $AddonUpscaleCreateOnly) { throw '-AddonUpscaleActive cannot be combined with -AddonUpscaleCreateOnly' }
+if (($AddonUpscaleStateSentinel -or $AddonUpscaleStateNoRestore -or $AddonUpscaleInjectFailure) -and -not ($AddonUpscaleActive -or $AddonUpscaleEvalOnly)) {
+    throw '-AddonUpscaleStateSentinel / -AddonUpscaleStateNoRestore / -AddonUpscaleInjectFailure need -AddonUpscaleActive or -AddonUpscaleEvalOnly'
+}
 if (@($ShaderBindingsOnly, $OverlapOnly, $IdentityOnly, $DxgiAdapterOnly, $ResizeOnly, $ResizeDlssOnly, $ResizeGpuOnly, $ResizeBackBufferOnly, $BackBufferProvenanceOnly, $GpuPipelineOnly, $DlssGpuPipelineOnly, $CameraOnly, $MultiSwapOnly, $LateAddonOnly, $ColorOnly, $ExposureOnly, $OutputOnly, $InfluenceOnly, $CombinedOnly, $GBufferOnly, $GBufferContentOnly, $GBufferReferenceOnly, $GBufferMaterialOnly, $ToksvigOnly, $JitterOnly, $JitterRasterOnly, $GBufferJitterOnly, $SceneJitterOnly, $SceneMipOnly, $SceneSamplingOnly, $ScenePhaseSweepOnly, $LdrOutputOnly, $HistoryOnly, $TaaInfluenceOnly, $AddonUpscaleOnly, $HudOnly, $Frame1MvOnly, $AddonNgxObserveOnly, $AddonHudObserveOnly, $AddonCoreInitOnly, $AddonUpscaleCreateOnly, $AddonUpscaleEvalOnly, $RenderDocCaptureOnly | Where-Object { $_ }).Count -gt 1) {
     throw 'Select only one targeted harness mode'
 }

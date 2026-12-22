@@ -51,19 +51,29 @@
         $addonHudLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_hud_' }) }
         if ($case.Name -eq 'hud-observe') { Assert-AddonHudObserve $trace $addon $case.Name }
         elseif ($addonHudLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonHudLines.Count) addon_hud_* events with OPTISCALER_ADDON_HUD_OBSERVE unset" }
+        # E1.11c: with -AddonUpscaleActive every case is checked for the core init and the evaluation; shader-bindings does not load the
+        # whole add-on log, so only those lines are read for it.
+        $addonOn = $addon
+        if ($null -eq $addonOn -and $AddonUpscaleActive) {
+            $addonOn = @([IO.File]::ReadLines($addonPath) | Where-Object { $_.Contains('event=core_') -or $_.Contains('event=addon_upscale') })
+        }
         # E1.10: minimal core init. core-init requires it; every other case must show no core_init / core_shutdown event (env var unset).
-        $addonCoreLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=core_(init|shutdown)\b' }) }
+        $addonCoreLines = if ($null -eq $addonOn) { @() } else { @($addonOn | Where-Object { $_ -match '\bevent=core_(init|shutdown)\b' }) }
         if ($case.Name -eq 'core-init') { Assert-AddonCoreInit $addon $caseDirectory $case.Name }
-        elseif ($case.Name -in @('upscale-create', 'upscale-eval') -or $AddonUpscaleActive) { Assert-AddonCoreInit $addon $caseDirectory $case.Name }
+        elseif ($case.Name -in @('upscale-create', 'upscale-eval') -or $AddonUpscaleActive) { Assert-AddonCoreInit $addonOn $caseDirectory $case.Name }
         elseif ($addonCoreLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonCoreLines.Count) core_init/core_shutdown events with OPTISCALER_ADDON_CORE_INIT unset" }
         # E1.11a: native FSR 2.2 DX11 create/release in the add-on. upscale-create requires it; every other case must show no addon_upscale_* event.
-        $addonUpscaleLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_upscale_(route|create|cycle|handles)\b' }) }
+        $addonUpscaleLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_upscale_(route|create|cycle|handles|census[a-z_]*)\b' }) }
         if ($case.Name -eq 'upscale-create') { Assert-AddonUpscaleCreate $addon $case.Name }
         elseif ($addonUpscaleLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonUpscaleLines.Count) addon_upscale_* events with OPTISCALER_ADDON_UPSCALE_CREATE unset" }
         # E1.11b: evaluation into an add-on-owned texture. upscale-eval requires it (after the ngx-observe assertions below); every other case
         # must show none of its events.
-        $addonEvalLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_upscale( |_(eval_|control\b|state\b|release\b|trivial\b|edge\b))' }) }
-        if ($AddonUpscaleActive -and $case.Name -ne 'upscale-eval') { Assert-AddonUpscaleEval $trace $addon $case.Name }
+        $addonEvalLines = if ($null -eq $addonOn) { @() } else { @($addonOn | Where-Object { $_ -match '\bevent=addon_upscale( |_(eval_|control\b|state\b|release\b|trivial\b|edge\b|sentinel\b|window_))' }) }
+        # Only DLSS cases evaluate: in the other cases the enabled evaluation must have stayed idle.
+        if ($AddonUpscaleActive -and $case.Name -ne 'upscale-eval') {
+            if ($dlssCase) { Assert-AddonUpscaleEval $trace $addon $case.Name }
+            else { Assert-AddonUpscaleIdle $addonOn $case.Name }
+        }
         elseif ($case.Name -ne 'upscale-eval' -and $addonEvalLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonEvalLines.Count) addon_upscale evaluation events with OPTISCALER_ADDON_UPSCALE_EVAL unset" }
         # V2 (Stage 1 c, GITC-inspired): NGX parameter readback, MV sanity and jitter-delta tracking, all on the sampled frames
         # that carry an eval contract. Negative controls live in the trace: missing_key_control must be not_found and the

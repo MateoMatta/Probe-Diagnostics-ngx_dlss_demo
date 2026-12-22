@@ -71,10 +71,24 @@
         $upscaleCreate = $null
         if ($AddonUpscaleCreateOnly -and -not $AddonUpscaleCreateOff) { $upscaleCreate = '1' }
         [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_UPSCALE_CREATE', $upscaleCreate, 'Process')
+        $createMode = $null
+        if ($upscaleCreate -and $AddonUpscaleCreateControl) { $createMode = 'control' }
+        if ($upscaleCreate -and $AddonUpscaleCreateLeak) { $createMode = 'leak' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_UPSCALE_CREATE_MODE', $createMode, 'Process')
         # E1.11b: evaluate the add-on's own feature; -AddonUpscaleEvalOff = negative control (variable unset).
         $upscaleEval = $null
         if (($AddonUpscaleEvalOnly -or $AddonUpscaleActive) -and -not $AddonUpscaleEvalOff) { $upscaleEval = '1' }
         [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_UPSCALE_EVAL', $upscaleEval, 'Process')
+        # E1.11c: context state test modes of the evaluation (all unset by default).
+        $stateSentinel = $null
+        if ($AddonUpscaleStateSentinel) { $stateSentinel = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_UPSCALE_STATE_SENTINEL', $stateSentinel, 'Process')
+        $stateNoRestore = $null
+        if ($AddonUpscaleStateNoRestore) { $stateNoRestore = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_UPSCALE_STATE_NO_RESTORE', $stateNoRestore, 'Process')
+        $inject = $null
+        if ($AddonUpscaleInjectFailure) { $inject = $AddonUpscaleInjectFailure }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_UPSCALE_EVAL_INJECT', $inject, 'Process')
         $detailStart = $null
         if ($case.Name -in @('frame-correlation', 'gbuffer-content')) { $detailStart = '115' }
         if ($ResizeBackBufferOnly) { $detailStart = if ($ResizeBackBufferStep -eq 1) { '118' } else { '238' } }
