@@ -315,16 +315,18 @@ The parent project also ships two hooks in `.claude/settings.json` (`.claude/hoo
 
 **I. Push changes in the NGX DLSS Demo**
 
+Each Stage uses one branch with the **same name in both repositories** (app and demo). Stage 1: `1_Add-on_nativo_x64`. Stage 2: `2_Puente_IPC_x86-x64`. In a new Stage, replace the branch name in the commands below (see IV in the app README).
+
 #General location from Optiscaler as ReShade Addon to access NGX DLSS Demo folder
 ```bash
 cd external/Probe-Diagnostics-ngx_dlss_demo
-git checkout main
+git checkout 1_Add-on_nativo_x64
 git add .
 git commit -m "Description_for_changes_in_the_demo"
-git push origin main
+git push origin 1_Add-on_nativo_x64
 ```
 
 #Particular location from Optiscaler as ReShade Addon to access NGX DLSS Demo folder
 ```bash
-cd C:\Users\USER\Documents\Optiscaler_as_ReShade_Addon\OptiScaler-as-ReShade-Addon-32-64bits\external\Probe-Diagnostics-ngx_dlss_demo; git checkout main; git add .; git commit -m "Description_for_changes_in_the_demo"; git push origin main
+cd C:\Users\USER\Documents\Optiscaler_as_ReShade_Addon\OptiScaler-as-ReShade-Addon-32-64bits\external\Probe-Diagnostics-ngx_dlss_demo; git checkout 1_Add-on_nativo_x64; git add .; git commit -m "Description_for_changes_in_the_demo"; git push origin 1_Add-on_nativo_x64
 ```
