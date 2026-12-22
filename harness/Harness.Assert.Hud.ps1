@@ -237,10 +237,10 @@ $script:UpscaleDriverTypes = @('Thread', 'Semaphore', 'Timer')
 # type = @(lowest, highest) allowed difference; each was also seen with no feature created (control runs) or is a release by the host.
 $script:UpscaleHostExceptions = @{ 'IoCompletion' = @(0, 1); 'Thread' = @(-2, 0); 'ALPC_Port' = @(-8, 0) }
 $script:UpscaleHandleTransient = 4
-# Legitimate driver growth is a one-off step. All censuses of 2026-12-21 (including the runs with no feature): steps at cycles 1, 2,
-# 4, 5, 11, 15 and, inside the window 31..100, never more than one step per run (cen2 191955, cycle 68); ALPC_Port never increased
-# there. Two steps are accepted as margin, and growth in both check intervals (80->90, 90->100) is a leak. A leak that grows at most
-# twice in the window (for example every 30 cycles or slower) still passes; so does an ALPC_Port leak that host releases cancel
+# Legitimate driver growth is a one-off step. All censuses of 2026-12-21 (including the runs with no feature): steps at cycles 1 to 6,
+# 11, 15 and, inside the window 31..100, never more than one step per run (191955 cycle 68, 214017 cycle 79, 214633 cycle 40); ALPC_Port
+# never increased there. The rule counts steps, not their size (size cap planned for E1.13). Two steps are accepted as margin, and growth in both check intervals (80->90, 90->100) is a leak. A leak that grows at most
+# twice in the window still passes (depends on the phase; always so from a period of about 35 cycles); so does an ALPC_Port leak that host releases cancel
 # within the same sample.
 $script:UpscaleMaxGrowthSteps = 2
 

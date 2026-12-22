@@ -345,7 +345,7 @@
                 if ($window -lt 1) { throw "$($case.Name): no add-on window binding recorded with the evaluation active" }
                 # The view check above can hardly fail (the add-on output has no RTV/DSV bind flag), so the host bind COUNT per present
                 # must also be what this case logs without the evaluation. Figures specific to this scene and demo, taken from the
-                # inactive runs of 2026-12-21 (27 all-target-bindings logs, among them 163428, 181201, 183831, 195928: 23 binds in
+                # inactive runs (27 all-target-bindings logs, 24 of 2026-12-21 and 3 of 2026-12-19, among them 163428, 181201, 183831, 195928: 23 binds in
                 # every present from 3 on; present 2 is 23 except in 085004). The startup presents 0..2 split the same work
                 # differently from run to run and their sum is one of three values, also without the evaluation: 639 (181201,
                 # 183831, 195928), 657 (015427, 155446), 621 (085004). A difference of exactly 18 at startup therefore passes.

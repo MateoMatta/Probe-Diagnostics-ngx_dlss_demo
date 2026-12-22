@@ -253,6 +253,26 @@ The late-registration test creates a real DX11 render-target texture, then manua
 
 The GPU pipeline test polls each event query immediately with `D3D11_ASYNC_GETDATA_DONOTFLUSH` and records `not_ready` or `complete`, separately from the count of unretired queries. `not_ready` means the result was not available at that poll; it does not prove that the GPU has started executing it or that frames overlap on the GPU. The final bounded drain flushes and checks completion.
 
+### Add-on selectors (E1.8 to E1.11c)
+
+These cases check the add-on, not only the demo. Each needs the diagnostic `OptiScaler.addon64`. Run one harness at a time.
+
+| Selector | Case | What it checks | Control that must FAIL |
+|---|---|---|---|
+| `-AddonNgxObserveOnly` | `ngx-observe` | The add-on sees the NGX evaluation itself: pointers, parameter values, depth and MV content | `-AddonNgxObserveOff` |
+| `-AddonHudObserveOnly` | `hud-observe` | HUD-less texture and mask handed to the add-on | `-AddonHudNoTag` |
+| `-AddonCoreInitOnly` | `core-init` | OptiScaler core starts without installing hooks | `-AddonCoreInitOff` |
+| `-AddonUpscaleCreateOnly` | `upscale-create` | 100 create/release cycles of FSR 2.2 with a handle census per object type (`-SecondsPerCase 120`) | `-AddonUpscaleCreateOff`, `-AddonUpscaleCreateLeak` |
+| `-AddonUpscaleEvalOnly` | `upscale-eval` | FSR 2.2 evaluated into an add-on-owned texture, compared with trivial upscales | `-AddonUpscaleEvalOff` |
+
+Modifiers: `-AddonUpscaleCreateControl` (with `-AddonUpscaleCreateOnly`) runs the same cycles without creating a feature and must PASS.
+`-AddonUpscaleActive` keeps the add-on evaluation on in any selector or in the full suite (non-interference). With the evaluation on,
+`-AddonUpscaleStateSentinel` binds sentinel state, `-AddonUpscaleStateNoRestore` skips the isolation (together they must FAIL) and
+`-AddonUpscaleInjectFailure fail|throw` breaks one evaluation (must FAIL).
+
+Planned, not run yet: E1.14 (all upscaler and frame-generation variants) and E1.15 (x64 bridges per game API; also uses `-dx12` and
+`-vk`). See `ARCHITECTURE_PLAN.md` in the parent repository.
+
 ## Linux Support
 
 **Build Steps:**
