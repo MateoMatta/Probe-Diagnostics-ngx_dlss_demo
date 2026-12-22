@@ -2317,6 +2317,14 @@ public:
 
                 m_NGXWrapper->EvaluateSuperSampling(m_CommandList, preResolveColor, m_RenderTargets->m_ResolvedColor,
                     m_RenderTargets->m_MotionVectors, m_RenderTargets->m_Depth, m_ToneMappingPass->GetExposureTexture(), *m_View, ResetScene, true, jitterOffset);
+#if USE_DX11
+                // C6: the same lifecycle probes as the TAA path, also under DLSS. Both return unless their env var is set.
+                if (temporal_diagnostics::enabled(GetDevice()))
+                {
+                    temporal_diagnostics::verify_multiple_swapchains(GetDevice());
+                    temporal_diagnostics::verify_late_addon_resource(GetDevice());
+                }
+#endif
             }
             else
             {
@@ -2818,6 +2826,7 @@ int main(int argc, char *argv[])
 
 #if defined(_WIN32) && USE_DX11
     temporal_diagnostics::renderdoc_finish();
+    temporal_diagnostics::release_diagnostic_hud();
 #endif
     deviceManager->Shutdown();
 #ifdef _DEBUG

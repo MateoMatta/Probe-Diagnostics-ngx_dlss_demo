@@ -102,7 +102,18 @@
                 @($lateLog | Where-Object { $_ -match 'event=logger_shutdown dropped=0 file_write_failed=0 .*truncated=0' }).Count -ne 1) {
                 throw "$($case.Name): pre-registration resource was not observed as unknown with clean logging"
             }
-            if (@($addon | Where-Object { $_ -match "event=resource_lifetime action=create\b.*resource=0x0*$resource\b generation=[1-9]\d*\b" }).Count -ne 1) {
+            $primaryCreates = @($addon | Where-Object { $_ -match "event=resource_lifetime action=create\b.*resource=0x0*$resource\b generation=[1-9]\d*\b" })
+            if ($AddonLifecycleOnly) {
+                # E1.13: under DLSS with the add-on's per-sample staging copies the texture address is reused by earlier short-lived
+                # textures. Exactly one creation must match the texture itself (32x32, format 28), and it must be the last lifetime
+                # event of that address before the demo's own creation marker.
+                $events = @($addon | Where-Object { $_ -match "event=resource_lifetime action=(create|destroy)\b.*resource=0x0*$resource\b" -and $_ -match '\bqpc=(\d+)' -and [long]$Matches[1] -le $creationQpc })
+                if (-not $events.Count -or $events[-1] -notmatch 'action=create\b.*\bsize=32x32 format=28\b') {
+                    throw "$($case.Name): primary add-on did not observe pre-registration resource creation"
+                }
+                $primaryCreates = @($primaryCreates | Where-Object { $_ -match '\bsize=32x32 format=28\b' })
+            }
+            if ($primaryCreates.Count -ne 1) {
                 throw "$($case.Name): primary add-on did not observe pre-registration resource creation"
             }
             $controlCreated = @($trace | Where-Object { $_ -match 'event=late_addon_control_created resource=' })

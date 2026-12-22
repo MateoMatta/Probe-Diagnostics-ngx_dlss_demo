@@ -64,6 +64,11 @@
     @{ Switch = @('AddonUpscaleCreateOnly'); Cases = @(@{ Name = 'upscale-create'; Args = '-aamode temporal'; Readback = $false }) },
     # E1.11b: evaluate the add-on's own FSR 2.2 feature with the observed resources (env OPTISCALER_ADDON_UPSCALE_EVAL=1 + core init + observer); not part of the default suite.
     @{ Switch = @('AddonUpscaleEvalOnly'); Cases = @(@{ Name = 'upscale-eval'; Args = '-aamode dlss -diagnostic-camera'; Readback = $false }) },
+    # E1.13 (C6): the three lifecycle cases under DLSS with C1-C4 and the evaluation active (names kept so their assertions apply).
+    @{ Switch = @('AddonLifecycleOnly'); Cases = @(
+        @{ Name = 'resource-resize-dlss'; Args = '-aamode dlss -diagnostic-resize -diagnostic-hud'; Readback = $false },
+        @{ Name = 'multi-swapchain'; Args = '-aamode dlss -diagnostic-hud'; Readback = $false },
+        @{ Name = 'late-addon-resource'; Args = '-aamode dlss -diagnostic-hud'; Readback = $false }) },
     @{ Switch = @('Frame1MvOnly'); Filter = 'frame1-mv' }
     )
 }

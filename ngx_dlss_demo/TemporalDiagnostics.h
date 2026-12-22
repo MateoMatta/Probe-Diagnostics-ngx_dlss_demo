@@ -172,6 +172,8 @@ namespace temporal_diagnostics
     void draw_diagnostic_hud(nvrhi::IDevice* device, nvrhi::ICommandList* commandList,
                              donut::engine::CommonRenderPasses* passes, nvrhi::IFramebuffer* framebuffer,
                              const nvrhi::Viewport& viewport);
+    // Releases the HUD device objects; call before the device is destroyed.
+    void release_diagnostic_hud();
     // E1.7a: optional in-process RenderDoc capture of ONE frame, only when -diagnostic-renderdoc-capture-frame <N> is on the
     // command line. renderdoc_init loads renderdoc.dll only then (already injected, else OPTISCALER_RENDERDOC_DLL, else the
     // default install path). renderdoc_frame_begin(frame) is called at the start of every Render call with the frame number

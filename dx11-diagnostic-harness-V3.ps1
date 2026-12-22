@@ -124,6 +124,13 @@ param(
     [switch]$AddonUpscaleStateSentinel,
     [switch]$AddonUpscaleStateNoRestore,
     [ValidateSet('', 'fail', 'throw')][string]$AddonUpscaleInjectFailure = '',
+    # E1.13 (C6): -AddonLifecycleOnly runs three DLSS cases (resource-resize-dlss, multi-swapchain, late-addon-resource) with the
+    # NGX observer, readback, HUD locator, core init and the add-on evaluation all active (it implies -AddonUpscaleActive), with
+    # -diagnostic-hud and HUD samples every 30 frames up to 300 (demo and add-on), and adds the lifecycle assertions. Controls:
+    # -AddonHudNoTag (demo never tags), -AddonHudNoTagAfterResize (the textures recreated by a resize stay untagged),
+    # -AddonNgxObserveOff (observer unset).
+    [switch]$AddonLifecycleOnly,
+    [switch]$AddonHudNoTagAfterResize,
     # E1.7a: RenderDoc capture of the original G-buffer frame WITHOUT ReShade (see the -RenderDocCaptureOnly block). -RenderDocFrame
     # is the frame to capture (default 120; a frame that is never reached makes the run FAIL). NGX/DLSS does not start under
     # RenderDoc (E1.7a evidence: aa_fallback at frame 1), so the default is -RenderDocAaMode temporal at -RenderDocWidth x
@@ -171,6 +178,7 @@ param(
 if ($RenderDocIdentityOracle) { $RenderDocCaptureOnly = [switch]::Present }
 $DemoRoot = $PSScriptRoot
 $HarnessParts = Join-Path $PSScriptRoot 'harness'
+if ($AddonLifecycleOnly) { $AddonUpscaleActive = [switch]::Present }
 . (Join-Path $HarnessParts 'Harness.Prelude.ps1')
 . (Join-Path $HarnessParts 'Harness.Cases.ps1')
 . (Join-Path $HarnessParts 'Harness.Assert.Common.ps1')
@@ -266,6 +274,10 @@ try {
         }
     }
     Write-Phase "phase=summary passed=$passed failed=$($failures.Count)"
+    # E1.13: visible notice only (no PASS/FAIL change). OPTISCALER_PROBE_SHADER_BINDINGS is set only by the shader-bindings case.
+    if (@($cases | ForEach-Object { $_.Name }) -notcontains 'shader-bindings') {
+        Write-Output "SHADER_BINDINGS_NOT_IN_RUN cases=$(@($cases).Count): shader-bindings case and logging are not part of this run; it is NOT closing evidence on its own"
+    }
     Write-Output "HARNESS_SUMMARY passed=$passed failed=$($failures.Count)"
     if ($failures.Count -gt 0) {
         foreach ($failure in $failures) { Write-Output "HARNESS_FAILURE $failure" }

@@ -52,16 +52,23 @@
         $ngxObserve = $null
         if ($AddonNgxObserveOnly -and -not $AddonNgxObserveOff) { $ngxObserve = '1' }
         if ($AddonUpscaleEvalOnly -or $AddonUpscaleActive) { $ngxObserve = '1' }   # E1.11b evaluates from the observer hook
+        if ($AddonLifecycleOnly -and $AddonNgxObserveOff) { $ngxObserve = $null }   # C6 control: the evaluation has no observer
         [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_NGX_OBSERVE', $ngxObserve, 'Process')
         # E1.8b: declared test-mode readback of depth/MV by the add-on (second opt-in variable; off whenever the observer is off).
         [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_NGX_READBACK', $ngxObserve, 'Process')
         # E1.9: add-on HUD locator (opt-in) and the demo-side negative control that skips the SetPrivateData tag.
         $hudObserve = $null
-        if ($AddonHudObserveOnly) { $hudObserve = '1' }
+        if ($AddonHudObserveOnly -or $AddonLifecycleOnly) { $hudObserve = '1' }
         [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_HUD_OBSERVE', $hudObserve, 'Process')
         $hudNoTag = $null
-        if ($AddonHudObserveOnly -and $AddonHudNoTag) { $hudNoTag = '1' }
+        if (($AddonHudObserveOnly -or $AddonLifecycleOnly) -and $AddonHudNoTag) { $hudNoTag = '1' }
+        if ($AddonLifecycleOnly -and $AddonHudNoTagAfterResize) { $hudNoTag = '2' }
         [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_HUD_NO_TAG', $hudNoTag, 'Process')
+        # E1.13 (C6): HUD samples after the resizes (demo and add-on), only for the lifecycle selector.
+        $hudExtraFrames = $null
+        if ($AddonLifecycleOnly) { $hudExtraFrames = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_HUD_EXTRA_FRAMES', $hudExtraFrames, 'Process')
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_HUD_EXTRA_FRAMES', $hudExtraFrames, 'Process')
         # E1.10: minimal core init (Config + State + core logger) in the add-on; -AddonCoreInitOff = negative control (variable unset).
         $coreInit = $null
         if ($AddonCoreInitOnly -and -not $AddonCoreInitOff) { $coreInit = '1' }
@@ -112,11 +119,14 @@
         $multiSwap = $null
         if ($case.Name -eq 'multi-swapchain') { $multiSwap = '1' }
         [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_MULTISWAP_TEST', $multiSwap, 'Process')
+        # E1.13 (C6): only the lifecycle selector also creates and destroys a second D3D11 device (frame 150).
+        $secondDevice = if ($AddonLifecycleOnly -and $multiSwap) { '1' } else { $null }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_SECOND_DEVICE_TEST', $secondDevice, 'Process')
         $caseDirectory = Join-Path $output $case.Name
         if (-not $Replay) { New-Item -ItemType Directory -Path $caseDirectory | Out-Null }
         $lateAddonPath = $null
+        if ($case.Name -eq 'late-addon-resource') { $lateDirectory = Join-Path $caseDirectory 'late-addon' }   # also read by -ReplayDir
         if (-not $Replay -and $case.Name -eq 'late-addon-resource') {
-            $lateDirectory = Join-Path $caseDirectory 'late-addon'
             New-Item -ItemType Directory -Path $lateDirectory | Out-Null
             foreach ($file in @('OptiScaler.addon64', 'OptiScaler.ini')) {
                 Copy-Item -LiteralPath (Join-Path $workingDirectory $file) -Destination $lateDirectory

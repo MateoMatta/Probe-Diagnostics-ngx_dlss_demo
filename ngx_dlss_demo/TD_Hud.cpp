@@ -26,11 +26,21 @@ namespace
     };
     constexpr uint32_t kHudRoleHudless = 1, kHudRoleMask = 2;
 
-    bool hud_tag_disabled()
+    // "1" = never tag; "2" = tag the first pair only, so the textures recreated by a resize stay untagged (C6 negative control).
+    bool hud_tag_disabled(bool recreated)
     {
         wchar_t value[8] {};
         const DWORD size = GetEnvironmentVariableW(L"OPTISCALER_DEMO_HUD_NO_TAG", value, 8);
-        return size == 1 && value[0] == L'1';
+        return size == 1 && (value[0] == L'1' || (value[0] == L'2' && recreated));
+    }
+
+    // Frames with a readback sample: 30..120 by default; 30..300 (same step) only with OPTISCALER_DEMO_HUD_EXTRA_FRAMES=1, so that
+    // the HUD hand-off is also checked after the resizes of -diagnostic-resize (requested at frames 120 and 240).
+    uint64_t hud_last_sampled_frame()
+    {
+        wchar_t value[8] {};
+        const DWORD size = GetEnvironmentVariableW(L"OPTISCALER_DEMO_HUD_EXTRA_FRAMES", value, 8);
+        return size == 1 && value[0] == L'1' ? 300 : 120;
     }
 
     HRESULT tag_hud_resource(ID3D11Resource* resource, uint32_t role)
@@ -276,6 +286,7 @@ void draw_diagnostic_hud(nvrhi::IDevice* device, nvrhi::ICommandList* commandLis
     }
     if (!hud.hudless || hud.width != backDesc.width || hud.height != backDesc.height)
     {
+        const bool recreated = static_cast<bool>(hud.hudless);
         nvrhi::TextureDesc desc = backDesc;
         desc.isRenderTarget = false;
         desc.isUAV = false;
@@ -291,7 +302,7 @@ void draw_diagnostic_hud(nvrhi::IDevice* device, nvrhi::ICommandList* commandLis
         hud.maskFramebuffer = device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(hud.mask));
         hud.width = backDesc.width;
         hud.height = backDesc.height;
-        const bool skipTag = hud_tag_disabled();
+        const bool skipTag = hud_tag_disabled(recreated);
         HRESULT tagHudless = E_FAIL, tagMask = E_FAIL;
         if (!skipTag)
         {
@@ -314,8 +325,15 @@ void draw_diagnostic_hud(nvrhi::IDevice* device, nvrhi::ICommandList* commandLis
                   hud_pipeline(device, passes, hudState.opaquePso, framebuffer, false), hud.opaqueSet, kHudOpaqueBox);
     draw_hud_rect(commandList, passes, framebuffer, viewport,
                   hud_pipeline(device, passes, hudState.blendPso, framebuffer, true), hud.translucentSet, kHudTranslucentBox);
-    if (log.frame >= 30 && log.frame <= 120 && log.frame % 30 == 0)
+    static const uint64_t lastSampledFrame = hud_last_sampled_frame();
+    if (log.frame >= 30 && log.frame <= lastSampledFrame && log.frame % 30 == 0)
         verify_diagnostic_hud(device, backBuffer);
+}
+
+// The file-global hudState would otherwise keep its device children alive until process exit, after the device is released.
+void release_diagnostic_hud()
+{
+    hudState = HudState {};
 }
 }
 #endif

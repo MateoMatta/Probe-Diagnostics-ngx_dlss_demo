@@ -60,7 +60,7 @@ function Assert-AddonHudObserve($trace, $addon, $caseName) {
     $demoSamples = @($trace | Where-Object { $_ -match '\bevent=hud_resources frame=\d+ ' })
     if ($demoSamples.Count -lt 3) { throw "${caseName}: expected >=3 demo hud_resources samples, got $($demoSamples.Count)" }
     $tagLines = @($trace | Where-Object { $_ -match '\bevent=hud_tag ' })
-    $tagStatus = if ($tagLines.Count -eq 1 -and $tagLines[0] -match '\bstatus=(\w+)$') { $Matches[1] } else { "lines=$($tagLines.Count)" }
+    $tagStatus = if ($tagLines.Count -ge 1) { (@($tagLines | ForEach-Object { if ($_ -match '\bstatus=(\w+)$') { $Matches[1] } else { 'malformed' } } | Select-Object -Unique) -join ',') } else { 'lines=0' }
     $observe = @($addon | Where-Object { $_ -match '\bevent=addon_hud_observe mode=enabled env=OPTISCALER_ADDON_HUD_OBSERVE ' })
     if ($observe.Count -ne 1) { throw "${caseName}: expected exactly one addon_hud_observe mode=enabled line, saw $($observe.Count) (OPTISCALER_ADDON_HUD_OBSERVE unset?)" }
     $resLines = @($addon | Where-Object { $_ -match '\bevent=addon_hud_resources\b' })
@@ -78,6 +78,9 @@ function Assert-AddonHudObserve($trace, $addon, $caseName) {
         if ($addonCheck.ContainsKey($Matches[1])) { throw "${caseName}: duplicate addon_hud_check on frame $($Matches[1])" }
         $addonCheck[$Matches[1]] = @($Matches[0..7])
     }
+    # E1.13 (C6): the size of every sample must agree too (it changes with a resize).
+    $addonSize = @{}
+    foreach ($line in @($addon | Where-Object { $_ -match '\bevent=addon_hud_check\b' })) { if ($line -match '\bframe=(\d+) size=(\d+x\d+) ') { $addonSize[$Matches[1]] = $Matches[2] } }
     $sum = @($addon | Where-Object { $_ -match '\bevent=addon_hud_observe_summary samples=(\d+) ok=(\d+) missing=0 errors=0$' })
     if ($sum.Count -ne 1) { throw "${caseName}: expected exactly one addon_hud_observe_summary with missing=0 errors=0, saw $($sum.Count)" }
     $paired = 0; $minPercent = 100.0; $maxDelta = 0.0; $hudPixelsSeen = 0
@@ -89,6 +92,7 @@ function Assert-AddonHudObserve($trace, $addon, $caseName) {
         if ($addonRes[$frame][0] -ne $demoPtr[0]) { throw "${caseName}: frame ${frame}: hudless pointer differs: demo 0x$($demoPtr[0].ToString('X')) addon 0x$($addonRes[$frame][0].ToString('X'))" }
         if ($addonRes[$frame][1] -ne $demoPtr[1]) { throw "${caseName}: frame ${frame}: mask pointer differs: demo 0x$($demoPtr[1].ToString('X')) addon 0x$($addonRes[$frame][1].ToString('X'))" }
         if (-not $addonCheck.ContainsKey($frame)) { throw "${caseName}: frame ${frame}: addon_hud_resources ok but no addon_hud_check" }
+        if ($line -notmatch '\bsize=(\d+x\d+) ' -or $addonSize[$frame] -ne $Matches[1]) { throw "${caseName}: frame ${frame}: add-on HUD size $($addonSize[$frame]) differs from the demo's $($Matches[1])" }
         $c = $addonCheck[$frame]
         $addonHud = [long]$c[2]; $addonChanged = [long]$c[6]
         if ($addonHud -ne $demoHud -or [long]$c[3] -ne $demoOpaque -or [long]$c[4] -ne $demoTranslucent) { throw "${caseName}: frame ${frame}: add-on mask pixels hud=$addonHud opaque=$($c[3]) translucent=$($c[4]) != demo hud=$demoHud opaque=$demoOpaque translucent=$demoTranslucent" }
@@ -103,6 +107,79 @@ function Assert-AddonHudObserve($trace, $addon, $caseName) {
     }
     if ($resLines.Count -ne $demoSamples.Count -or $addonCheck.Count -ne $demoSamples.Count) { throw "${caseName}: add-on $($resLines.Count) addon_hud_resources / $($addonCheck.Count) addon_hud_check for $($demoSamples.Count) demo samples" }
     Write-Output ("ADDON_HUD_OBSERVE case=$caseName demo_samples=$($demoSamples.Count) paired=$paired pointers_equal=2/2 hud_pixels=$hudPixelsSeen addon_changed_min_pct=" + $minPercent.ToString('0.####', [cultureinfo]::InvariantCulture) + " max_changed_delta_vs_demo=$maxDelta threshold_pct=$($script:AddonHudMinChangedPercent) demo_tag=$tagStatus status=pass")
+}
+
+# E1.13 (criterion C6, only with -AddonLifecycleOnly): no duplicated events, no leaked or repeated objects and HUD hand-off after every
+# recreation, on top of the assertions the three cases already have. The handle counts of the evaluation summary are only reported: one
+# before/after pair cannot separate a leak from driver growth.
+function Assert-AddonLifecycle($trace, $addon, $lateDirectory, $caseName) {
+    if ($null -eq $addon) { throw "${caseName}: no add-on log" }
+    $all = @($addon)
+    $count = { param($lines, $pattern) @($lines | Where-Object { $_ -match $pattern }).Count }
+    # No duplicated evaluate events: frames 1..N, once each, and N equals the observer's own counter.
+    $frames = @($all | ForEach-Object { if ($_ -match '\bevent=addon_ngx_evaluate frame=(\d+) ') { [int]$Matches[1] } })
+    for ($i = 0; $i -lt $frames.Count; ++$i) { if ($frames[$i] -ne $i + 1) { throw "${caseName}: addon_ngx_evaluate duplicated or missing: line $($i + 1) is frame $($frames[$i])" } }
+    if ($frames.Count -eq 0 -or (& $count $all "\bevent=addon_ngx_observe_summary evaluates=$($frames.Count) missing=0 hook_installed=1\b") -ne 1) { throw "${caseName}: addon_ngx_observe_summary does not report the $($frames.Count) evaluate lines" }
+    $bad = & $count $all '\bevent=addon_ngx_evaluate\b(?!.*\bstatus=ok\b)'
+    if ($bad) { throw "${caseName}: $bad addon_ngx_evaluate line(s) without status=ok" }
+    $traceEnd = @($trace | Where-Object { $_ -match '\bevent=trace_end\b' })
+    if ($traceEnd.Count -ne 1 -or $traceEnd[0] -notmatch '\bframe=(\d+) ' -or [int]$Matches[1] -ne $frames.Count) { throw "${caseName}: $($frames.Count) evaluates do not match the demo's frame count: $($traceEnd -join ' | ')" }
+    $created = & $count $all '\bevent=addon_upscale_eval_create result=ok\b'
+    $expectedCreated = if ($caseName -eq 'resource-resize-dlss') { 3 } else { 1 }
+    if ($created -ne $expectedCreated) { throw "${caseName}: features_created=$created, expected ${expectedCreated}: the feature was released while its device and swapchain were alive" }
+    $released = (& $count $all '\bevent=addon_upscale_eval_recreate\b') + (& $count $all '\bevent=addon_upscale_release reason=destroy_swapchain features=1 ')
+    if ($created -lt 1 -or $created -ne $released) { throw "${caseName}: features_created=$created differs from releases=$released" }
+    $deviceEnd = @($all | Where-Object { $_ -match '\bevent=resource_lifetime_device_end\b' })
+    # multi-swapchain also creates and destroys a second D3D11 device with its own swapchain; it must not touch the feature.
+    $devices = 1
+    if ($caseName -eq 'multi-swapchain') {
+        $devices = 2
+        if ((& $count $trace '\bevent=second_device_result status=pass$') -ne 1 -or (& $count $all '\bevent=init_device device=.* api=d3d11 ') -ne 2) { throw "${caseName}: the second D3D11 device was not created or not observed" }
+    }
+    if ($deviceEnd.Count -ne $devices -or @($deviceEnd | Where-Object { $_ -notmatch '\bremaining=0\b' }).Count) { throw "${caseName}: tracked resources did not close with the device: $($deviceEnd -join ' | ')" }
+    # HUD textures: one tag per creation (the resize creates them twice more); every sample uses the textures of the latest tag, and
+    # every tag has at least one sample.
+    $tags = @(); $used = @{}
+    foreach ($line in $trace) {
+        if ($line -match '\bevent=hud_tag hudless=([0-9A-Fa-f]+) mask=([0-9A-Fa-f]+) .*\bsize=(\d+x\d+) status=(\w+)$') {
+            if ($Matches[4] -ne 'tagged') { throw "${caseName}: hud_tag status=$($Matches[4]): $line" }
+            $tags += [pscustomobject]@{ Hudless = $Matches[1]; Mask = $Matches[2]; Size = $Matches[3] }
+        }
+        elseif ($line -match '\bevent=hud_resources frame=(\d+) hudless=([0-9A-Fa-f]+) .*\bmask=([0-9A-Fa-f]+) .*\bsize=(\d+x\d+) ') {
+            if (-not $tags.Count -or $tags[-1].Hudless -ne $Matches[2] -or $tags[-1].Mask -ne $Matches[3] -or $tags[-1].Size -ne $Matches[4]) { throw "${caseName}: HUD sample of frame $($Matches[1]) does not use the textures of the latest hud_tag: $line" }
+            $used[$tags.Count - 1] = 1 + [int]$used[$tags.Count - 1]
+        }
+    }
+    $expectedSizes = if ($caseName -eq 'resource-resize-dlss') { '640x360,800x450,640x360' } else { '640x360' }
+    $sizes = @($tags | ForEach-Object { $_.Size }) -join ','
+    if ($sizes -ne $expectedSizes) { throw "${caseName}: HUD textures were created with sizes $sizes, expected $expectedSizes" }
+    for ($i = 0; $i -lt $tags.Count; ++$i) { if (-not $used[$i]) { throw "${caseName}: no HUD sample for the textures of size $($tags[$i].Size) (creation $($i + 1))" } }
+    $sampleFrames = @($trace | ForEach-Object { if ($_ -match '\bevent=hud_resources frame=(\d+) ') { [int]$Matches[1] } })
+    if (-not @($sampleFrames | Where-Object { $_ -gt 120 }).Count) { throw "${caseName}: no HUD sample after frame 120 (the lifecycle event of this case)" }
+    $samplesPerSize = @(0..($tags.Count - 1) | ForEach-Object { "$($tags[$_].Size):$($used[$_])" }) -join ','
+    $late = ''
+    if ($caseName -eq 'late-addon-resource') {
+        # The second copy of the add-on lives inside one rendered frame (load, two binds, unload): no present and no evaluate, so C1-C4
+        # can only be initialised and closed there. Everything it may claim is asserted; nothing is claimed about observation.
+        $lateLogs = @(Get-ChildItem -LiteralPath $lateDirectory -Filter 'OptiScaler-ReShade_*.log')
+        if ($lateLogs.Count -ne 1) { throw "${caseName}: expected one late add-on log, got $($lateLogs.Count)" }
+        $lateLog = @(Get-Content -LiteralPath $lateLogs[0].FullName)
+        foreach ($once in @('\bevent=core_init config=1 state=1 hooks_installed=0 logger=1 ', '\bevent=core_init\b',
+                '\bevent=core_shutdown hooks_installed=0 changed_prologues=0 changed_iat=0 logger_closed=1$', '\bevent=core_shutdown\b',
+                '\bevent=addon_hud_observe mode=enabled ', '\bevent=addon_upscale_eval_mode mode=enabled ',
+                '\bevent=addon_ngx_observe_summary evaluates=0 missing=0 ', '\bevent=addon_hud_observe_summary samples=0 ok=0 missing=0 errors=0$',
+                '\bevent=addon_upscale_eval_summary evaluates=0 succeeded=0 failures=0 samples=0 control_done=0 features_created=0 releases=0 ',
+                '\bevent=addon_detach presents=0 ')) {
+            $seen = & $count $lateLog $once
+            if ($seen -ne 1) { throw "${caseName}: late add-on log: expected exactly one line matching '$once', saw $seen" }
+        }
+        $never = & $count $lateLog '\bevent=(addon_ngx_evaluate|addon_ngx_params|addon_hud_resources|addon_hud_check|addon_upscale_eval_create|addon_upscale|addon_upscale_eval_error)\b'
+        if ($never) { throw "${caseName}: late add-on log has $never observation or evaluation line(s) although it saw no present and no evaluate" }
+        $late = ' late_addon=core_init:1,core_shutdown:1,presents:0,evaluates:0,hud_samples:0,features:0'
+    }
+    $handles = 'unavailable'
+    foreach ($line in $all) { if ($line -match '\bevent=addon_upscale_eval_summary .* handles_before=(\d+) handles_after=(\d+) ') { $handles = "$($Matches[1])->$($Matches[2])" } }
+    Write-Output "ADDON_LIFECYCLE case=$caseName evaluates=$($frames.Count) duplicates=0 features_created=$created releases=$released d3d11_devices=$devices hud_samples_per_creation=$samplesPerSize device_end_remaining=0 handles_reported_only=$handles$late status=pass"
 }
 
 # E1.10 (criterion K1). The add-on initialises only Config + State + the core logger when OPTISCALER_ADDON_CORE_INIT=1. "No hooks" is MEASURED by
@@ -189,12 +266,20 @@ function Test-UpscaleHandleCensus($all, $after, $caseName) {
         if ($steps.Count -gt $script:UpscaleMaxGrowthSteps) { throw "${caseName}: handle leak: $name grew in $($steps.Count) separate steps after cycle $($script:UpscaleCensusBaseCycle) (cycles $($steps -join ',')); at most $($script:UpscaleMaxGrowthSteps) accepted" }
         $stepCounts[$name] = $steps.Count
     }
+    # E1.13: the step count above cannot see how big a step is (one step of +100 driver threads passed). Cap the size of each
+    # single-cycle increase of the driver threads inside the same window.
+    $maxDriverStep = 0
+    foreach ($cycle in ($script:UpscaleCensusBaseCycle + 1)..100) {
+        $size = $census[$cycle].Driver - $census[$cycle - 1].Driver
+        if ($size -gt $script:UpscaleMaxDriverStepThreads) { throw "${caseName}: handle leak: driver threads grew by $size in one step at cycle $cycle; at most $($script:UpscaleMaxDriverStepThreads) accepted" }
+        $maxDriverStep = [math]::Max($maxDriverStep, $size)
+    }
     $first, $middle, $last = $script:UpscaleCensusCheckCycles
     if ($census[$middle].Driver -gt $census[$first].Driver -and $census[$last].Driver -gt $census[$middle].Driver) { throw "${caseName}: handle leak: driver threads grew in both intervals $first->$middle and $middle->$last ($($census[$first].Driver), $($census[$middle].Driver), $($census[$last].Driver))" }
     if ($badSum.Count) { throw "${caseName}: census $($badSum[0])" }
     if ([math]::Abs($after - $census[100].Total) -gt $script:UpscaleHandleTransient) { throw "${caseName}: handles_after=$after is not within $($script:UpscaleHandleTransient) of the census total $($census[100].Total) at cycle 100" }
     $exceptionText = if ($exceptions.Count) { $exceptions -join ',' } else { 'none' }
-    return [pscustomobject]@{ DriverDelta = $driverDelta; Exceptions = $exceptionText; DriverSteps = $stepCounts['driver threads'] }
+    return [pscustomobject]@{ DriverDelta = $driverDelta; Exceptions = $exceptionText; DriverSteps = $stepCounts['driver threads']; DriverMaxStep = $maxDriverStep }
 }
 
 function Assert-AddonUpscaleCreate($addon, $caseName) {
@@ -226,7 +311,7 @@ function Assert-AddonUpscaleCreate($addon, $caseName) {
     $addonArray = @($addon)
     $routeIndex = [array]::IndexOf($addonArray, $route[0]); $controlIndex = [array]::IndexOf($addonArray, $control[0]); $mainIndex = [array]::IndexOf($addonArray, $main[0])
     if ($routeIndex -lt 0 -or $controlIndex -le $routeIndex -or $mainIndex -le $controlIndex) { throw "${caseName}: addon_upscale lines are not ordered route < control < ok" }
-    Write-Output "ADDON_UPSCALE_CREATE case=$caseName backend=fsr22 cycles=100 handles_before=$before handles_after=$after handles_init=$init handles_cycle1=$cycle1 mode=$mode excluded_driver=$($script:UpscaleDriverModules -join ',')($($script:UpscaleDriverTypes -join ',')) driver_threads_delta=$($leak.DriverDelta) driver_growth_steps=$($leak.DriverSteps) host_exceptions=$($leak.Exceptions) warmup_cycles=30 hooks_installed=0 control_zero_output=error private_kb_before=$privBefore private_kb_after=$privAfter elapsed_ms=$elapsed status=pass"
+    Write-Output "ADDON_UPSCALE_CREATE case=$caseName backend=fsr22 cycles=100 handles_before=$before handles_after=$after handles_init=$init handles_cycle1=$cycle1 mode=$mode excluded_driver=$($script:UpscaleDriverModules -join ',')($($script:UpscaleDriverTypes -join ',')) driver_threads_delta=$($leak.DriverDelta) driver_growth_steps=$($leak.DriverSteps) driver_max_step=$($leak.DriverMaxStep) host_exceptions=$($leak.Exceptions) warmup_cycles=30 hooks_installed=0 control_zero_output=error private_kb_before=$privBefore private_kb_after=$privAfter elapsed_ms=$elapsed status=pass"
 }
 
 # E1.11c upscale-create handle census rule (see Test-UpscaleHandleCensus).
@@ -239,10 +324,16 @@ $script:UpscaleHostExceptions = @{ 'IoCompletion' = @(0, 1); 'Thread' = @(-2, 0)
 $script:UpscaleHandleTransient = 4
 # Legitimate driver growth is a one-off step. All censuses of 2026-12-21 (including the runs with no feature): steps at cycles 1 to 6,
 # 11, 15 and, inside the window 31..100, never more than one step per run (191955 cycle 68, 214017 cycle 79, 214633 cycle 40); ALPC_Port
-# never increased there. The rule counts steps, not their size (size cap planned for E1.13). Two steps are accepted as margin, and growth in both check intervals (80->90, 90->100) is a leak. A leak that grows at most
-# twice in the window still passes (depends on the phase; always so from a period of about 35 cycles); so does an ALPC_Port leak that host releases cancel
-# within the same sample.
+# never increased there. Two steps are accepted as margin, and growth in both check intervals (80->90, 90->100) is a leak. A leak that grows at most
+# twice in the window still passes (depends on the phase; always so from a period of about 35 cycles) if no step exceeds the size cap; so does an
+# ALPC_Port leak that host releases cancel within the same sample.
 $script:UpscaleMaxGrowthSteps = 2
+# E1.13 size cap of one single-cycle increase of the driver threads inside the window. Evidence (all censuses of 2026-12-21, 19 runs, with and
+# without a feature): inside the window the largest legitimate increase was +1 (191955 cycle 68, 214017 cycle 79, 214633 cycle 40); outside it
+# (cycles 1..30) +1, +2, +4, +5 (213811 cycle 6) and one burst of +17 (run-20261221-191614 cycle 5, control with NO feature created: the driver
+# starts a whole pool at once). Nothing shows that burst cannot happen after cycle 30, so the cap is that largest observation, with no further
+# margin (16 above the largest in-window step). Known limit: a leak of up to 17 threads per step, in at most 2 steps, still passes.
+$script:UpscaleMaxDriverStepThreads = 17
 
 # E1.11b thresholds. All values are on the mapping x/(1+x) of the linear images (mean absolute difference per channel).
 # bilinear_mad bounds are sanity bounds only: above the minimum the output is not the plain bilinear upscale within rounding, below the

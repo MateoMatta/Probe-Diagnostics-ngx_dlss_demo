@@ -4932,8 +4932,45 @@ void verify_late_addon_resource(nvrhi::IDevice* device)
     log.write("event=late_addon_result status=complete");
 }
 
+// E1.13 (C6), opt-in OPTISCALER_DEMO_SECOND_DEVICE_TEST=1: at frame 150 a second D3D11 device with its own swapchain is created and
+// destroyed. Nothing that belongs to the first device may be released by that.
+static void verify_second_device()
+{
+    auto& log = logger();
+    wchar_t setting[8] {};
+    if (log.frame != 150 || GetEnvironmentVariableW(L"OPTISCALER_DEMO_SECOND_DEVICE_TEST", setting, 8) != 1 || setting[0] != L'1')
+        return;
+    const HWND window = CreateWindowExW(0, L"STATIC", L"OptiScaler diagnostic second device", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr,
+                                        nullptr, GetModuleHandleW(nullptr), nullptr);
+    HRESULT hr = E_FAIL;
+    if (window)
+    {
+        DXGI_SWAP_CHAIN_DESC desc {};
+        desc.BufferDesc.Width = 64;
+        desc.BufferDesc.Height = 64;
+        desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 1;
+        desc.OutputWindow = window;
+        desc.Windowed = TRUE;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        ComPtr<IDXGISwapChain> chain;
+        ComPtr<ID3D11Device> second;
+        ComPtr<ID3D11DeviceContext> context;
+        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain,
+                                           &second, nullptr, &context);
+        log.write("event=second_device_created hr=0x%08X device=%p chain=%p", static_cast<unsigned>(hr),
+                  static_cast<void*>(second.Get()), static_cast<void*>(chain.Get()));
+    }
+    if (window)
+        DestroyWindow(window);
+    log.write("event=second_device_result status=%s", SUCCEEDED(hr) ? "pass" : "fail");
+}
+
 void verify_multiple_swapchains(nvrhi::IDevice* device)
 {
+    verify_second_device();
     auto& log = logger();
     if (log.frame != 120)
         return;
