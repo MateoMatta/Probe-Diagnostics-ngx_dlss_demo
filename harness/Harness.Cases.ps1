@@ -5,6 +5,10 @@ $caseData = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'cas
 $cases = @($caseData.Base)
 if (($AddonUpscaleCreateControl -or $AddonUpscaleCreateLeak) -and (-not $AddonUpscaleCreateOnly -or ($AddonUpscaleCreateControl -and $AddonUpscaleCreateLeak))) { throw '-AddonUpscaleCreateControl / -AddonUpscaleCreateLeak need -AddonUpscaleCreateOnly and exclude each other' }
 if ($AddonUpscaleActive -and $AddonUpscaleCreateOnly) { throw '-AddonUpscaleActive cannot be combined with -AddonUpscaleCreateOnly' }
+if (($AddonUpscaler -or $AddonDlssPreset) -and -not $AddonUpscaleEvalOnly) { throw '-AddonUpscaler / -AddonDlssPreset need -AddonUpscaleEvalOnly' }
+if ($AddonDlssPreset -and $AddonUpscaler -ne 'dlss') { throw '-AddonDlssPreset needs -AddonUpscaler dlss' }
+if ($AddonDlssdForce -and $AddonUpscaler -ne 'dlssd') { throw '-AddonDlssdForce needs -AddonUpscaler dlssd' }
+if ($AddonDlssdNoGuides -and $AddonUpscaler -ne 'dlssd') { throw '-AddonDlssdNoGuides needs -AddonUpscaler dlssd' }
 if (($AddonUpscaleStateSentinel -or $AddonUpscaleStateNoRestore -or $AddonUpscaleInjectFailure) -and -not ($AddonUpscaleActive -or $AddonUpscaleEvalOnly)) {
     throw '-AddonUpscaleStateSentinel / -AddonUpscaleStateNoRestore / -AddonUpscaleInjectFailure need -AddonUpscaleActive or -AddonUpscaleEvalOnly'
 }

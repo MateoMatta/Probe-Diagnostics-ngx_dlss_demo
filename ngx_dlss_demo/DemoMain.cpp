@@ -2315,6 +2315,20 @@ public:
                 std::shared_ptr<PlanarView> renderPlanarView = std::dynamic_pointer_cast<PlanarView, IView>(m_View);
                 float2 jitterOffset = renderPlanarView->GetPixelOffset();
 
+#if USE_DX11
+                // E1.14a (D12): off unless OPTISCALER_DEMO_DLSSD_GUIDES=1; the G-buffer was filled above for this frame.
+                static const bool dlssdGuides = []
+                {
+                    wchar_t value[8] = {};
+                    return GetEnvironmentVariableW(L"OPTISCALER_DEMO_DLSSD_GUIDES", value, 8) == 1 && value[0] == L'1';
+                }();
+                if (dlssdGuides)
+                    m_NGXWrapper->PublishRayReconstructionGuides(m_RenderTargets->m_GBufferDiffuse,
+                        m_RenderTargets->m_GBufferSpecular, m_RenderTargets->m_GBufferNormals,
+                        static_cast<unsigned int>(renderOffset.x), static_cast<unsigned int>(renderOffset.y),
+                        affineToHomogeneous(renderPlanarView->GetViewMatrix()), renderPlanarView->GetProjectionMatrix(false));
+#endif
+
                 m_NGXWrapper->EvaluateSuperSampling(m_CommandList, preResolveColor, m_RenderTargets->m_ResolvedColor,
                     m_RenderTargets->m_MotionVectors, m_RenderTargets->m_Depth, m_ToneMappingPass->GetExposureTexture(), *m_View, ResetScene, true, jitterOffset);
 #if USE_DX11

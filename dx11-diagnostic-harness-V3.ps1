@@ -124,6 +124,17 @@ param(
     [switch]$AddonUpscaleStateSentinel,
     [switch]$AddonUpscaleStateNoRestore,
     [ValidateSet('', 'fail', 'throw')][string]$AddonUpscaleInjectFailure = '',
+    # E1.14a (only with -AddonUpscaleEvalOnly): native DX11 backend of the add-on's feature (OPTISCALER_ADDON_UPSCALER) and DLSS render
+    # preset A..O (OPTISCALER_ADDON_DLSS_PRESET). Without -AddonUpscaler the variable is unset (FSR 2.2, log as before). Every
+    # creation must then log addon_upscale_backend with actual = requested: a fallback never passes.
+    [ValidateSet('', 'fsr22', 'fsr31', 'dlss', 'dlssd', 'xess')][string]$AddonUpscaler = '',
+    [ValidatePattern('^[A-O]?$')][string]$AddonDlssPreset = '',
+    # E1.14a (D12-D14): -AddonUpscaler dlssd also sets OPTISCALER_DEMO_DLSSD_GUIDES=1 (the demo publishes its G-buffer). The control
+    # -AddonDlssdNoGuides leaves it unset and must FAIL with missing_dlssd_inputs.
+    [switch]$AddonDlssdNoGuides,
+    # The add-on refuses dlssd on DX11 (dlssd_dx11_blocked: NVIDIA's DLSS-RR 310.9.16 crashes there), so -AddonUpscaler dlssd FAILs
+    # with that reason. -AddonDlssdForce sets OPTISCALER_ADDON_DLSSD_DX11_FORCE=1 to retest; without it the variable is cleared.
+    [switch]$AddonDlssdForce,
     # E1.13 (C6): -AddonLifecycleOnly runs three DLSS cases (resource-resize-dlss, multi-swapchain, late-addon-resource) with the
     # NGX observer, readback, HUD locator, core init and the add-on evaluation all active (it implies -AddonUpscaleActive), with
     # -diagnostic-hud and HUD samples every 30 frames up to 300 (demo and add-on), and adds the lifecycle assertions. Controls:

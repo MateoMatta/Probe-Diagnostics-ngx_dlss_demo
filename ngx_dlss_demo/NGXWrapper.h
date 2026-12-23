@@ -70,6 +70,11 @@ namespace donut::render
         NVSDK_NGX_Parameter* m_ngxParameters = nullptr;
         NVSDK_NGX_Handle* m_dlssFeature = nullptr;
 
+        // E1.14a: the block holds pointers to these two, so they live as long as the wrapper.
+        dm::float4x4 m_rrWorldToView = dm::float4x4::identity();
+        dm::float4x4 m_rrViewToClip = dm::float4x4::identity();
+        struct ID3D11Resource* m_rrNormals = nullptr; // G-buffer normals + roughness, not owned
+
         void InitializeNGX(nvrhi::IDevice* device, const wchar_t* rwLogsFolder);
         void ShutdownNGX();
 
@@ -99,6 +104,10 @@ namespace donut::render
         bool IsNGXInitialized() const { return m_ngxInitialized; }
 
         bool IsFeatureSupported(NVSDK_NGX_FeatureDiscoveryInfo* dis);
+
+        void PublishRayReconstructionGuides(nvrhi::ITexture* diffuseAlbedo, nvrhi::ITexture* specularAlbedo,
+            nvrhi::ITexture* normalsRoughness, unsigned int baseX, unsigned int baseY, const dm::float4x4& worldToView,
+            const dm::float4x4& viewToClip);
 
         void EvaluateSuperSampling(
             nvrhi::ICommandList* commandList,

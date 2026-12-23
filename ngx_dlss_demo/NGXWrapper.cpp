@@ -606,6 +606,37 @@ NVSDK_NGX_Resource_VK TextureToResourceVK(nvrhi::ITexture * tex, nvrhi::TextureS
 }
 #endif
 
+// E1.14a (D12), opt-in by OPTISCALER_DEMO_DLSSD_GUIDES=1: the demo's real G-buffer of this frame, under the key names that
+// NVIDIA's DLSS-RR helper uses (nvsdk_ngx_helpers_dlssd_d3d.h). Roughness is packed in normals.w. Specular holds F0 (emissive
+// on emissive texels), not the EnvBRDF albedo the DLSS-RR guide asks for. Matrices: row major, row vectors, no jitter.
+void NGXWrapper::PublishRayReconstructionGuides(nvrhi::ITexture* diffuseAlbedo, nvrhi::ITexture* specularAlbedo,
+            nvrhi::ITexture* normalsRoughness, unsigned int baseX, unsigned int baseY, const dm::float4x4& worldToView,
+            const dm::float4x4& viewToClip)
+{
+#if USE_DX11
+    if (m_ngxParameters == nullptr || m_Device->getGraphicsAPI() != nvrhi::GraphicsAPI::D3D11)
+        return;
+    const auto resource = [](nvrhi::ITexture* texture) -> ID3D11Resource*
+    {
+        return texture->getNativeObject(nvrhi::ObjectTypes::D3D11_Resource);
+    };
+    m_rrWorldToView = worldToView;
+    m_rrViewToClip = viewToClip;
+    m_ngxParameters->Set("DLSS.Input.DiffuseAlbedo", resource(diffuseAlbedo));
+    m_ngxParameters->Set("DLSS.Input.SpecularAlbedo", resource(specularAlbedo));
+    // Not set here: NVIDIA's DLSS evaluate helper rewrites every "GBuffer.*" key, so the normals go in through its parameters.
+    m_rrNormals = resource(normalsRoughness);
+    m_ngxParameters->Set("DLSS.Input.DiffuseAlbedo.Subrect.Base.X", baseX);
+    m_ngxParameters->Set("DLSS.Input.DiffuseAlbedo.Subrect.Base.Y", baseY);
+    m_ngxParameters->Set("DLSS.Input.SpecularAlbedo.Subrect.Base.X", baseX);
+    m_ngxParameters->Set("DLSS.Input.SpecularAlbedo.Subrect.Base.Y", baseY);
+    m_ngxParameters->Set("DLSS.Input.Normals.Subrect.Base.X", baseX);
+    m_ngxParameters->Set("DLSS.Input.Normals.Subrect.Base.Y", baseY);
+    m_ngxParameters->Set("WorldToViewMatrix", static_cast<void*>(&m_rrWorldToView));
+    m_ngxParameters->Set("ViewToClipMatrix", static_cast<void*>(&m_rrViewToClip));
+#endif
+}
+
 void NGXWrapper::EvaluateSuperSampling(nvrhi::ICommandList* commandList,
             nvrhi::ITexture* unresolvedColor,
             nvrhi::ITexture* resolvedColor,
@@ -674,6 +705,8 @@ void NGXWrapper::EvaluateSuperSampling(nvrhi::ICommandList* commandList,
                 D3D11DlssEvalParams.InTranslucencySubrectBase = renderingOffset;
                 D3D11DlssEvalParams.InMVSubrectBase           = renderingOffset;
                 D3D11DlssEvalParams.InRenderSubrectDimensions = renderingSize;
+                // E1.14a: null unless PublishRayReconstructionGuides ran (the key "GBuffer.Normals").
+                D3D11DlssEvalParams.GBufferSurface.pInAttrib[NVSDK_NGX_GBUFFER_NORMALS] = m_rrNormals;
 
                 temporal_diagnostics::log_dlss_inputs(d3dcontext, unresolvedColorResource, resolvedColorResource, depthResource,
                     motionVectorsResource, exposureResource, renderingSize.Width, renderingSize.Height,

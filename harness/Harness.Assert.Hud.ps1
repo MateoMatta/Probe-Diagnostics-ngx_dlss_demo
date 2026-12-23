@@ -344,14 +344,22 @@ $script:UpscaleMaxDriverStepThreads = 17
 # quality measurement and was calibrated only on this scene.
 $script:UpscaleSampleFrames = @(120, 240, 480, 960, 1920)
 $script:UpscaleMinSamples = 3
-$script:UpscaleBilinearMadMin = 0.00015
-$script:UpscaleBilinearMadMax = 0.02
 $script:UpscaleContrastStdDevMin = 0.03
-$script:UpscaleDlssMargin = 1.10
 $script:UpscaleContrastMinFrames = 3
-$script:UpscaleControlStdDevMax = 0.005
 $script:UpscaleControlExpectedMean = @(0.333333, 0.2, 0.428571)   # 0.5/1.5, 0.25/1.25, 0.75/1.75
-$script:UpscaleControlMeanTolerance = 0.01
+# E1.14a: thresholds per backend (one table). Margin is the core criterion (dlss_mad against every trivial upscale) and is never below 1.0.
+# Measured before setting (upscale-eval, 320x180 -> 640x360, 5 samples, 3 contrast frames):
+#   fsr31 run-20261223-131534: bilinear_mad 0.000394..0.00158, dlss_mad 0.000227..0.001115, min_ratio 1.226, control std 0.000001, mean 0
+#   dlss  run-20261223-131327, -131404..-131511 (presets J,K,L,M), -131903 (F): bilinear_mad 0.000462..0.001972, dlss_mad 0 (bit-identical
+#         to the demo's own DLSS: the preset hint changed no pixel), min_ratio inf, control std 0.000092, mean 0.000139
+# Both families fit the fsr22 limits, which are kept. dlssd (creation refused) and xess (needs an Intel GPU) were never measured.
+$script:UpscaleThresholds = @{
+    fsr22 = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
+    fsr31 = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
+    dlss  = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
+    dlssd = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
+    xess  = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
+}
 $script:UpscaleMinDistinctValues = 8
 $script:UpscaleFollowSampleAfter = 30
 # E1.11c: state groups the sentinels must hold before a probed section (names of AddonD3D11State::Capture).
@@ -376,9 +384,25 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     $inv = [cultureinfo]::InvariantCulture
     $num = { param($t) [double]::Parse($t, $inv) }
     $all = @($addon)
+    $backend = if ($AddonUpscaler) { $AddonUpscaler } else { 'fsr22' }
+    $limits = $script:UpscaleThresholds[$backend]
+    # DLSS / DLSSD live inside the host's NGX: the demo shuts NGX down before it destroys its swapchain, so they are released there.
+    $releaseExpected = if ($backend -eq 'dlss' -or $backend -eq 'dlssd') { 'host_ngx_shutdown' } else { 'destroy_swapchain' }
+    $hookLines = @($all | Where-Object { $_ -match '\bevent=addon_ngx_shutdown_hook\b' })
+    if ($releaseExpected -eq 'destroy_swapchain') {
+        if ($hookLines.Count -ne 0) { throw "${caseName}: the NGX shutdown of the host is hooked for backend $backend" }
+    }
+    elseif ($hookLines.Count -ne 1 -or $hookLines[0] -notmatch '\bevent=addon_ngx_shutdown_hook status=installed module=\S+ shutdown=1 shutdown1=1 detour_result=0$') { throw "${caseName}: expected one installed addon_ngx_shutdown_hook, saw $($hookLines.Count): $($hookLines -join ' | ')" }
     $mode = @($all | Where-Object { $_ -match '\bevent=addon_upscale_eval_mode mode=enabled env=OPTISCALER_ADDON_UPSCALE_EVAL ' })
     if ($mode.Count -ne 1) { throw "${caseName}: expected exactly one addon_upscale_eval_mode line, saw $($mode.Count) (OPTISCALER_ADDON_UPSCALE_EVAL unset?)" }
     $errors = @($all | Where-Object { $_ -match '\bevent=addon_upscale_eval_error\b' })
+    # E1.14a (D17, D18): dlssd on DX11 is refused once, before any NGX call. It does not upscale, so the case always fails here.
+    if ($AddonUpscaler -eq 'dlssd' -and -not $AddonDlssdForce) {
+        $blocked = @($errors | Where-Object { $_ -match '\bstage=inputs reason=dlssd_dx11_blocked frame=\d+$' })
+        $touched = @($all | Where-Object { $_ -match '\bevent=addon_upscale_(eval_create|backend|dlssd_guides|release)\b' })
+        if ($blocked.Count -ne 1 -or $errors.Count -ne 1 -or $touched.Count -ne 0) { throw "${caseName}: dlssd without -AddonDlssdForce: expected one dlssd_dx11_blocked refusal and no feature, saw $($blocked.Count) refusal(s), $($errors.Count) error line(s), $($touched.Count) feature line(s): $($errors -join ' | ')" }
+        throw "${caseName}: dlssd is refused on DX11 (dlssd_dx11_blocked), nothing was upscaled: $($blocked[0])"
+    }
     if ($errors.Count -ne 0) { throw "${caseName}: $($errors.Count) addon_upscale_eval_error line(s); first: $($errors[0])" }
     $demoFlags = @($trace | Where-Object { $_ -match '\bevent=ngx_dx11_create_flags\b' } | ForEach-Object { if ($_ -match '\bflags=0x([0-9A-Fa-f]+) ') { [Convert]::ToInt32($Matches[1], 16) } } | Sort-Object -Unique)
     if ($demoFlags.Count -ne 1) { throw "${caseName}: expected one demo ngx_dx11_create_flags value, saw $($demoFlags.Count)" }
@@ -386,7 +410,7 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     if ($create.Count -lt 1) { throw "${caseName}: no addon_upscale_eval_create line" }
     $features = @()
     foreach ($line in $create) {
-        if ($line -notmatch '\bevent=addon_upscale_eval_create result=ok frame=(\d+) backend=fsr22 route=ngx_in_process render=(\d+x\d+) output=(\d+x\d+) format=(10|28) create_flags=0x([0-9A-F]+) flags_source=eval_param_block hdr=([01]) depth_inverted=([01]) auto_exposure=([01]) low_res_mv=([01]) jittered_mv=([01]) exposure_texture=1 handles_before=(\d+)$') {
+        if ($line -notmatch "\bevent=addon_upscale_eval_create result=ok frame=(\d+) backend=$backend route=ngx_in_process" + ' render=(\d+x\d+) output=(\d+x\d+) format=(10|28) create_flags=0x([0-9A-F]+) flags_source=eval_param_block hdr=([01]) depth_inverted=([01]) auto_exposure=([01]) low_res_mv=([01]) jittered_mv=([01]) exposure_texture=1 handles_before=(\d+)$') {
             throw "${caseName}: invalid addon_upscale_eval_create (result=ok backend=fsr22 flags from the parameter block): $line"
         }
         $features += [pscustomobject]@{ Frame = [int]$Matches[1]; Render = $Matches[2]; Output = $Matches[3]; Format = [int]$Matches[4]; Flags = [Convert]::ToInt32($Matches[5], 16); Effective = @([int]$Matches[6], [int]$Matches[7], [int]$Matches[8], [int]$Matches[9], [int]$Matches[10]) }
@@ -398,6 +422,55 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     if ($format -ne 10 -and ($strict -or -not $AddonUpscaleActive)) { throw "${caseName}: output format=$format, the quality metrics are mandatory here (format 10)" }
     $measured = $format -eq 10
     if ($features[0].Frame -ne 1) { throw "${caseName}: the first feature was created on frame $($features[0].Frame), expected 1" }
+    $backendLines = @($all | Where-Object { $_ -match '\bevent=addon_upscale_backend\b' })
+    $backendText = ''
+    if (-not $AddonUpscaler) {
+        if ($backendLines.Count -ne 0) { throw "${caseName}: $($backendLines.Count) addon_upscale_backend line(s) although no backend was requested" }
+    }
+    else {
+        if ($backendLines.Count -ne $features.Count + 1) { throw "${caseName}: $($backendLines.Count) addon_upscale_backend line(s) for $($features.Count) creation(s) plus the control" }
+        $presetExpected = switch ($AddonUpscaler) { 'dlss' { if ($AddonDlssPreset) { $AddonDlssPreset } else { 'default' } } 'dlssd' { 'default' } default { 'none' } }
+        $modulePattern = switch ($AddonUpscaler) {
+            'xess' { '^libxess_dx11\.dll$' }
+            'dlss' { '^(nvngx_dlss\.dll|[^+ ]+\.bin)(\+(nvngx_dlss\.dll|[^+ ]+\.bin))*$' }
+            'dlssd' { '^(nvngx_dlssd\.dll|[^+ ]+\.bin)(\+(nvngx_dlssd\.dll|[^+ ]+\.bin))*$' }
+            default { '^OptiScaler\.addon64$' }
+        }
+        $backendVersion = $null
+        foreach ($line in $backendLines) {
+            if ($line -notmatch '\bevent=addon_upscale_backend frame=(\d+) requested=(\S+) actual=(\S+) version=(\d+\.\d+\.\d+) preset=(\S+) module=(\S+) result=(\S+)$') { throw "${caseName}: malformed addon_upscale_backend: $line" }
+            $bl = @($Matches[0..7])
+            if ($bl[2] -ne $AddonUpscaler -or $bl[3] -ne $AddonUpscaler -or $bl[7] -ne 'ok') { throw "${caseName}: backend requested=$($bl[2]) actual=$($bl[3]) result=$($bl[7]), expected $AddonUpscaler and ok" }
+            if ($bl[4] -eq '0.0.0') { throw "${caseName}: backend version=0.0.0 (not read from the live backend)" }
+            if ($backendVersion -and $bl[4] -ne $backendVersion) { throw "${caseName}: backend version differs between creations ($backendVersion and $($bl[4]))" }
+            $backendVersion = $bl[4]
+            if ($bl[5] -cne $presetExpected) { throw "${caseName}: backend preset=$($bl[5]), expected $presetExpected" }
+            if ($bl[6] -notmatch $modulePattern) { throw "${caseName}: backend module=$($bl[6]) does not implement $AddonUpscaler" }
+        }
+        $backendText = " backend_version=$backendVersion preset=$presetExpected module=$($bl[6])"
+    }
+    # E1.14a (D14): DLSSD runs on the demo's real guides: one line per creation that reached a sampled frame, each guide readable,
+    # not constant and finite, at least render sized, with the matrices.
+    $guideLines = @($all | Where-Object { $_ -match '\bevent=addon_upscale_dlssd_guides\b' })
+    if ($AddonUpscaler -ne 'dlssd') {
+        if ($guideLines.Count -ne 0) { throw "${caseName}: addon_upscale_dlssd_guides without the dlssd backend" }
+    }
+    else {
+        if ($guideLines.Count -lt 1 -or $guideLines.Count -gt $features.Count) { throw "${caseName}: $($guideLines.Count) addon_upscale_dlssd_guides line(s) for $($features.Count) creation(s)" }
+        foreach ($line in $guideLines) {
+            if ($line -notmatch '\bevent=addon_upscale_dlssd_guides frame=\d+ diffuse=0x([0-9A-F]+) diffuse_size=(\d+)x(\d+) diffuse_format=\d+ diffuse_check=(\S+) specular=0x([0-9A-F]+) specular_size=(\d+)x(\d+) specular_format=\d+ specular_check=(\S+) normals=0x([0-9A-F]+) normals_size=(\d+)x(\d+) normals_format=\d+ normals_check=(\S+) roughness=packed matrices=([01])$') { throw "${caseName}: malformed addon_upscale_dlssd_guides: $line" }
+            $g = @($Matches[0..13])
+            $renderSize = @($features[0].Render -split 'x' | ForEach-Object { [int]$_ })
+            foreach ($i in 0..2) {
+                $name = @('diffuse', 'specular', 'normals')[$i]
+                if ($g[1 + 4 * $i] -eq '0') { throw "${caseName}: dlssd guide $name is null" }
+                if ($g[4 + 4 * $i] -cne 'ok') { throw "${caseName}: dlssd guide $name content check is $($g[4 + 4 * $i]), expected ok" }
+                if ([int]$g[2 + 4 * $i] -lt $renderSize[0] -or [int]$g[3 + 4 * $i] -lt $renderSize[1]) { throw "${caseName}: dlssd guide $name is smaller than the render size $($features[0].Render)" }
+            }
+            if ($g[1] -eq $g[5] -or $g[1] -eq $g[9] -or $g[5] -eq $g[9]) { throw "${caseName}: two dlssd guides are the same texture: $line" }
+            if ($g[13] -ne '1') { throw "${caseName}: dlssd matrices missing" }
+        }
+    }
     $recreate = @($all | Where-Object { $_ -match '\bevent=addon_upscale_eval_recreate\b' })
     if ($recreate.Count -ne ($features.Count - 1)) { throw "${caseName}: $($recreate.Count) addon_upscale_eval_recreate lines for $($features.Count) creations" }
     for ($k = 0; $k -lt $recreate.Count; ++$k) {
@@ -443,11 +516,11 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     $controlDone = [int]$Matches[5]; $created = [int]$Matches[6]; $releases = [int]$Matches[7]; $reason = $Matches[8]
     $handlesBefore = [int]$Matches[9]; $handlesAfter = [int]$Matches[10]; $hooks = [int]$Matches[11]
     if ($total -ne $evaluates.Count -or $succeeded -ne $total -or $failures -ne 0) { throw "${caseName}: summary evaluates=$total succeeded=$succeeded failures=$failures for $($evaluates.Count) addon_ngx_evaluate lines" }
-    if ($created -ne $features.Count -or $releases -ne $features.Count -or $reason -ne 'destroy_swapchain' -or $controlDone -ne 1) { throw "${caseName}: summary features_created=$created releases=$releases release_reason=$reason control_done=$controlDone (expected $($features.Count), $($features.Count), destroy_swapchain, 1)" }
+    if ($created -ne $features.Count -or $releases -ne $features.Count -or $reason -ne $releaseExpected -or $controlDone -ne 1) { throw "${caseName}: summary features_created=$created releases=$releases release_reason=$reason control_done=$controlDone (expected $($features.Count), $($features.Count), $releaseExpected, 1)" }
     if ($hooks -ne 0) { throw "${caseName}: summary reports hooks_installed=$hooks" }
     if ($handlesBefore -le 0 -or $handlesAfter -le 0) { throw "${caseName}: handle counts are trivial (before=$handlesBefore after=$handlesAfter)" }
     $release = @($all | Where-Object { $_ -match '\bevent=addon_upscale_release\b' })
-    if ($release.Count -ne 1 -or $release[0] -notmatch '\bevent=addon_upscale_release reason=destroy_swapchain features=1 handles_after=\d+ hooks_installed=0 elapsed_ms=\d+$') { throw "${caseName}: expected exactly one addon_upscale_release at destroy_swapchain with hooks_installed=0, saw $($release.Count): $($release -join ' | ')" }
+    if ($release.Count -ne 1 -or $release[0] -notmatch "\bevent=addon_upscale_release reason=$releaseExpected " + 'features=1 handles_after=\d+ hooks_installed=0 elapsed_ms=\d+$') { throw "${caseName}: expected exactly one addon_upscale_release at $releaseExpected with hooks_installed=0, saw $($release.Count): $($release -join ' | ')" }
 
     $samples = @($all | Where-Object { $_ -match '\bevent=addon_upscale result=' })
     $followFrames = @()
@@ -472,7 +545,7 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
             }
             $m = @($Matches[0..22]); $frame = [int]$m[2]
             if ($frame -ne $expectedFrames[$i]) { throw "${caseName}: addon_upscale sample frame $frame, expected $($expectedFrames[$i])" }
-            if ($m[1] -ne 'ok' -or $m[3] -ne 'fsr22' -or $m[4] -ne '1' -or $m[5] -ne 'none') { throw "${caseName}: frame ${frame}: result=$($m[1]) backend=$($m[3]) feature_success=$($m[4]) reason=$($m[5])" }
+            if ($m[1] -ne 'ok' -or $m[3] -ne $backend -or $m[4] -ne '1' -or $m[5] -ne 'none') { throw "${caseName}: frame ${frame}: result=$($m[1]) backend=$($m[3]) feature_success=$($m[4]) reason=$($m[5])" }
             $current = @($features | Where-Object { $_.Frame -le $frame })[-1]
             if ($m[6] -ne $current.Output -or $m[7] -ne "$format" -or $m[8] -ne $current.Render) { throw "${caseName}: frame ${frame}: output=$($m[6]) format=$($m[7]) render=$($m[8]), expected $($current.Output), $format, $($current.Render)" }
             $observed = $evaluates[$frame]
@@ -498,7 +571,7 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
         $m = @($Matches[0..26]); $frame = [int]$m[2]
         if ($frame -ne $expectedFrames[$i]) { throw "${caseName}: addon_upscale sample frame $frame, expected $($expectedFrames[$i])" }
         # (1) success and backend
-        if ($m[1] -ne 'ok' -or $m[3] -ne 'fsr22' -or $m[4] -ne '1' -or $m[5] -ne 'none') { throw "${caseName}: frame ${frame}: result=$($m[1]) backend=$($m[3]) feature_success=$($m[4]) reason=$($m[5])" }
+        if ($m[1] -ne 'ok' -or $m[3] -ne $backend -or $m[4] -ne '1' -or $m[5] -ne 'none') { throw "${caseName}: frame ${frame}: result=$($m[1]) backend=$($m[3]) feature_success=$($m[4]) reason=$($m[5])" }
         # (2) output size
         $current = @($features | Where-Object { $_.Frame -le $frame })[-1]
         if ($m[6] -ne $current.Output -or $m[7] -ne '10' -or $m[8] -ne $current.Render) { throw "${caseName}: frame ${frame}: output=$($m[6]) format=$($m[7]) render=$($m[8]), expected $($current.Output), 10, $($current.Render)" }
@@ -511,8 +584,8 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
         if ($m[14] -ne $p[0] -or $m[15] -ne $p[1] -or $m[16] -ne $p[2]) { throw "${caseName}: frame ${frame}: jitter/mv_scale/reset $($m[14]) / $($m[15]) / $($m[16]) differ from addon_ngx_params $($p -join ' / ')" }
         # (3) bounded difference vs bilinear
         $mad = & $num $m[19]; $dlss = & $num $m[20]
-        if (-not ($mad -gt $script:UpscaleBilinearMadMin)) { throw "${caseName}: frame ${frame}: bilinear_mad=$($m[19]) is not above the minimum $($script:UpscaleBilinearMadMin) (plain bilinear upscale)" }
-        if (-not ($mad -lt $script:UpscaleBilinearMadMax)) { throw "${caseName}: frame ${frame}: bilinear_mad=$($m[19]) is not below the maximum $($script:UpscaleBilinearMadMax) (garbage)" }
+        if (-not ($mad -gt $limits.MadMin)) { throw "${caseName}: frame ${frame}: bilinear_mad=$($m[19]) is not above the minimum $($limits.MadMin) (plain bilinear upscale)" }
+        if (-not ($mad -lt $limits.MadMax)) { throw "${caseName}: frame ${frame}: bilinear_mad=$($m[19]) is not below the maximum $($limits.MadMax) (garbage)" }
         if (-not ($dlss -ge 0)) { throw "${caseName}: frame ${frame}: dlss_mad=$($m[20]) (the demo's output was not measured)" }
         if ($trivial[$i] -notmatch '\bevent=addon_upscale_trivial frame=(\d+) addon_output=0x([0-9A-F]+) game_output=0x([0-9A-F]+) bilinear_dlss_mad=([0-9.]+) jitter_bilinear_mad=([0-9.]+) jitter_dlss_mad=([0-9.]+) antijitter_bilinear_mad=([0-9.]+) antijitter_dlss_mad=([0-9.]+) nearest_bilinear_mad=([0-9.]+) nearest_dlss_mad=([0-9.]+)$' -or [int]$Matches[1] -ne $frame) { throw "${caseName}: frame ${frame}: missing or malformed addon_upscale_trivial: $($trivial[$i])" }
         $addonOutput = $Matches[2]; $gameOutput = $Matches[3]
@@ -526,8 +599,9 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
         if ($strict -and (& $num $m[26]) -gt $script:UpscaleContrastStdDevMin) {
             ++$contrastFrames
             $best = ($controls | Measure-Object -Minimum).Minimum
-            if (-not ($best -ge $script:UpscaleDlssMargin * $dlss)) { throw "${caseName}: frame ${frame}: dlss_mad=$($m[20]) is not closer to the demo's DLSS output than every trivial upscale by $($script:UpscaleDlssMargin)x (closest trivial $($best.ToString($inv)))" }
+            if (-not ($best -ge $limits.Margin * $dlss)) { throw "${caseName}: frame ${frame}: dlss_mad=$($m[20]) is not closer to the demo's DLSS output than every trivial upscale by $($limits.Margin)x (closest trivial $($best.ToString($inv)))" }
             if ($dlss -gt 0) { $ratioMin = [math]::Min($ratioMin, $best / $dlss) }
+            elseif (-not ($best -gt 0)) { throw "${caseName}: frame ${frame}: dlss_mad=0 and a trivial upscale is also identical to DLSS (nothing is discriminated)" }
         }
         if ($m[21] -ne '0' -or $m[24] -ne '0') { throw "${caseName}: frame ${frame}: nonfinite=$($m[21]) sentinel_pixels=$($m[24]) (output not fully written)" }
         # (5) auxiliary
@@ -539,7 +613,7 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
 
     # (4) constant-input control
     $control = @($all | Where-Object { $_ -match '\bevent=addon_upscale_control\b' })
-    if ($control.Count -ne 1 -or $control[0] -notmatch '\bevent=addon_upscale_control result=ok frame=360 backend=fsr22 evaluates=16 succeeded=16 output=(\d+x\d+) input=[-0-9.,]+ expected_mean=([-0-9.]+),([-0-9.]+),([-0-9.]+) mean=([-0-9.]+),([-0-9.]+),([-0-9.]+) stddev=([-0-9.]+),([-0-9.]+),([-0-9.]+) nonfinite=0 sentinel_pixels=0 distinct_values=(\d+)$') {
+    if ($control.Count -ne 1 -or $control[0] -notmatch "\bevent=addon_upscale_control result=ok frame=360 backend=$backend " + 'evaluates=16 succeeded=16 output=(\d+x\d+) input=[-0-9.,]+ expected_mean=([-0-9.]+),([-0-9.]+),([-0-9.]+) mean=([-0-9.]+),([-0-9.]+),([-0-9.]+) stddev=([-0-9.]+),([-0-9.]+),([-0-9.]+) nonfinite=0 sentinel_pixels=0 distinct_values=(\d+)$') {
         throw "${caseName}: expected exactly one successful addon_upscale_control (16/16, 640x360, nonfinite=0, fully written), saw $($control.Count): $($control -join ' | ')"
     }
     $c = @($Matches[0..11])
@@ -550,8 +624,8 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
         $stdMax = [math]::Max($stdMax, (& $num $c[8 + $k]))
         $meanError = [math]::Max($meanError, [math]::Abs((& $num $c[5 + $k]) - $script:UpscaleControlExpectedMean[$k]))
     }
-    if (-not ($stdMax -lt $script:UpscaleControlStdDevMax)) { throw "${caseName}: constant-input control std-dev $stdMax is not below $($script:UpscaleControlStdDevMax)" }
-    if (-not ($meanError -lt $script:UpscaleControlMeanTolerance)) { throw "${caseName}: constant-input control mean differs from the input colour by $meanError (tolerance $($script:UpscaleControlMeanTolerance))" }
+    if (-not ($stdMax -lt $limits.ControlStd)) { throw "${caseName}: constant-input control std-dev $stdMax is not below $($limits.ControlStd)" }
+    if (-not ($meanError -lt $limits.ControlMean)) { throw "${caseName}: constant-input control mean differs from the input colour by $meanError (tolerance $($limits.ControlMean))" }
 
     # E1.11c: every probed section (each creation, each sampled evaluate, the control, the release) reports the full context
     # fingerprint around it: nothing may differ, with or without the sentinels.
@@ -594,5 +668,5 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     }
     $f = { param($v) ([double]$v).ToString('0.######', $inv) }
     $quality = if ($measured) { "quality=measured bilinear_mad=$(& $f $madMin)..$(& $f $madMax) dlss_mad=$(& $f $dlssMin)..$(& $f $dlssMax)" } else { "quality=not_measured quality_reason=format_$format written=checked" }
-    Write-Output "ADDON_UPSCALE_EVAL case=$caseName backend=fsr22 sizes=$($addonSizes -join '/') features=$($features.Count) create_flags=0x$($flags.ToString('X')) evaluates=$total failures=0 samples=$($samples.Count) $quality distinct_min=$distinctMin discrimination=$(if ($strict) { "contrast_frames=$contrastFrames,min_ratio=$(& $f $ratioMin),margin=$($script:UpscaleDlssMargin)" } else { 'not_applied' }) control_stddev_max=$(& $f $stdMax) control_mean_error=$(& $f $meanError) thresholds=mad($($script:UpscaleBilinearMadMin),$($script:UpscaleBilinearMadMax)),stddev<$($script:UpscaleControlStdDevMax),mean<$($script:UpscaleControlMeanTolerance) handles_before=$handlesBefore handles_after=$handlesAfter hooks_installed=0 release=destroy_swapchain state_probes=$($states.Count) state_changed=none restore=$restore sentinel=$sentinel window_binds=$windowCount status=pass"
+    Write-Output "ADDON_UPSCALE_EVAL case=$caseName backend=$backend sizes=$($addonSizes -join '/') features=$($features.Count) create_flags=0x$($flags.ToString('X')) evaluates=$total failures=0 samples=$($samples.Count) $quality distinct_min=$distinctMin discrimination=$(if ($strict) { "contrast_frames=$contrastFrames,min_ratio=$(if ($ratioMin -eq [double]::MaxValue) { 'inf' } else { & $f $ratioMin }),margin=$($limits.Margin)" } else { 'not_applied' }) control_stddev_max=$(& $f $stdMax) control_mean_error=$(& $f $meanError) thresholds=mad($($limits.MadMin),$($limits.MadMax)),stddev<$($limits.ControlStd),mean<$($limits.ControlMean) handles_before=$handlesBefore handles_after=$handlesAfter hooks_installed=0 release=$releaseExpected state_probes=$($states.Count) state_changed=none restore=$restore sentinel=$sentinel window_binds=$windowCount$backendText status=pass"
 }

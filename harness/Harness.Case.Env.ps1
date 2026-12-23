@@ -86,6 +86,19 @@
         $upscaleEval = $null
         if (($AddonUpscaleEvalOnly -or $AddonUpscaleActive) -and -not $AddonUpscaleEvalOff) { $upscaleEval = '1' }
         [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_UPSCALE_EVAL', $upscaleEval, 'Process')
+        # E1.14a: backend and DLSS preset of the add-on evaluation (unset by default).
+        $upscalerName = $null
+        if ($AddonUpscaler) { $upscalerName = $AddonUpscaler }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_UPSCALER', $upscalerName, 'Process')
+        $dlssPreset = $null
+        if ($AddonDlssPreset) { $dlssPreset = $AddonDlssPreset }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_DLSS_PRESET', $dlssPreset, 'Process')
+        $dlssdGuides = $null
+        if ($AddonUpscaler -eq 'dlssd' -and -not $AddonDlssdNoGuides) { $dlssdGuides = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_DLSSD_GUIDES', $dlssdGuides, 'Process')
+        $dlssdForce = $null
+        if ($AddonDlssdForce) { $dlssdForce = '1' }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_DLSSD_DX11_FORCE', $dlssdForce, 'Process')
         # E1.11c: context state test modes of the evaluation (all unset by default).
         $stateSentinel = $null
         if ($AddonUpscaleStateSentinel) { $stateSentinel = '1' }
