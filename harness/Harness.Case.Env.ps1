@@ -144,6 +144,9 @@
         $preArchive = Move-ReShadeLogToArchive $workingDirectory 'pre' $case.Name
         if ($preArchive) { Write-Output "RESHADE_LOG_ARCHIVED phase=pre case=$($case.Name) path=$preArchive" }
         $stressArgument = if ($StressFps) { ' -stress-fps' } else { '' }
+        # E1.14-prep: optional window size (tools\Test-AddonDepthOwner.ps1); without the variable it is 640x360 as always.
+        $windowArgument = '-width 640 -height 360'
+        if ($env:OPTISCALER_HARNESS_WINDOW -match '^(\d+)x(\d+)$') { $windowArgument = "-width $($Matches[1]) -height $($Matches[2])" }
         $process = Start-Process -FilePath $executablePath -WorkingDirectory $workingDirectory `
-            -ArgumentList "-d3d11 -width 640 -height 360 $($case.Args)$stressArgument" -PassThru
+            -ArgumentList "-d3d11 $windowArgument $($case.Args)$stressArgument" -PassThru
         }

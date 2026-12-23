@@ -3295,6 +3295,15 @@ bool capture_gbuffer_identity(nvrhi::IDevice* device, nvrhi::ITexture* identity,
     std::set<uint32_t> distinctHashes(drawHashes.begin(), drawHashes.end());
     logger().write("event=gbuffer_identity_draws draws=%llu distinct_hashes=%llu",
                    static_cast<unsigned long long>(draws.size()), static_cast<unsigned long long>(distinctHashes.size()));
+    // E1.14-prep: draw table for tools\Test-AddonDepthOwner.ps1 (maps the add-on's original-pass draws to draw hashes).
+    wchar_t depthOwner[8] {};
+    if (GetEnvironmentVariableW(L"OPTISCALER_ADDON_DEPTH_OWNER", depthOwner, 8) == 1 && depthOwner[0] == L'1')
+        for (size_t i = 0; i < draws.size(); ++i)
+            logger().write("event=gbuffer_identity_draw ordinal=%llu draw_hash=%08X first_index=%u vertex_offset=%d "
+                           "index_count=%u first_instance=%u instances=%u",
+                           static_cast<unsigned long long>(i + 1), drawHashes[i], draws[i].indexStart,
+                           static_cast<int>(draws[i].vertexStart), draws[i].indexCount, draws[i].firstInstance,
+                           draws[i].instanceCount);
     std::vector<const donut::engine::Material*> byId(materials.size() + 1, nullptr);
     for (const auto* material : materials)
     {

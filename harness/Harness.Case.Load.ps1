@@ -2,7 +2,8 @@
 # Content: Per-case trace load, trace integrity, pacing, addon log. Original V2 lines 1014-1040 moved as-is (only $PSScriptRoot -> $DemoRoot).
         $replayTraceFiles = @(Get-ChildItem -LiteralPath $caseDirectory -Filter 'TemporalInputs_*.log')
         if ($replayTraceFiles.Count -ne 1) { throw "$($case.Name): expected one TemporalInputs_*.log in $caseDirectory, found $($replayTraceFiles.Count)" }
-        $trace = @(Get-Content -LiteralPath $replayTraceFiles[0].FullName)
+        # E1.14-prep: ReadAllLines instead of Get-Content (which adds note properties to every line): same strings, less RAM and time.
+        $trace = [IO.File]::ReadAllLines($replayTraceFiles[0].FullName)
         Assert-TraceIntegrity $trace $case
         if ($null -ne $terminalFrame -and $fastMode -like 'terminal*') {
             $verifiedFrame = [long]-1; $verifiedPacing = 0
@@ -26,4 +27,4 @@
             }
         }
         $addonPath = (Get-ChildItem -LiteralPath $caseDirectory -Filter 'OptiScaler-ReShade_*.log').FullName
-        $addon = if ($case.Name -eq 'shader-bindings') { $null } else { Get-Content -LiteralPath $addonPath }
+        $addon = if ($case.Name -eq 'shader-bindings') { $null } else { [IO.File]::ReadAllLines($addonPath) }
