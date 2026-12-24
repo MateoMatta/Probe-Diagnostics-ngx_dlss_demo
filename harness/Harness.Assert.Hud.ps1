@@ -211,6 +211,9 @@ function Assert-AddonCoreInit($addon, $caseDirectory, $caseName, $AllowedCoreErr
     # E1.11a: the 0x0 negative control makes the core log its own error lines; only those (allowed pattern) are tolerated.
     if ($AllowedCoreErrorPattern) { $coreErrors = @($coreErrors | Where-Object { $_ -notmatch $AllowedCoreErrorPattern }) }
     if ($coreErrors.Count) { throw "${caseName}: core log has $($coreErrors.Count) error-level line(s); first: $($coreErrors[0])" }
+    # E1.14b: the bridge installs no detour of its own; the core logs one "Hooking" line per detour it attaches.
+    $coreHooks = @($coreText | Where-Object { $_ -match '\] [^ ]*Hooks::\S+ Hooking ' })
+    if ("$AddonUpscaler".EndsWith('_12') -and $coreHooks.Count) { throw "${caseName}: core log shows $($coreHooks.Count) detour(s) in bridge mode; first: $($coreHooks[0])" }
     Write-Output "ADDON_CORE_INIT case=$caseName config=1 state=1 hooks_installed=0 probes=$probes iat_entries=$iatEntries ini=$ini core_log=$coreLogName core_log_bytes=$($coreLogs[0].Length) shutdown_hooks=0 status=pass"
 }
 
@@ -251,6 +254,12 @@ function Test-UpscaleHandleCensus($all, $after, $caseName) {
             if ($script:UpscaleDriverTypes -contains $type) { $delta -= $driverDelta }
             if ($delta -eq 0) { continue }
             $range = $script:UpscaleHostExceptions[$type]
+            if ("$AddonUpscaler".EndsWith('_12') -and $script:UpscaleBridgeHostExceptions[$type]) { $range = $script:UpscaleBridgeHostExceptions[$type] }
+            # A File handle may only be missing when the add-on logged that it was the ShadowPlay log.
+            if ($type -eq 'File' -and $range -and $delta -lt 0) {
+                $named = @($all | Where-Object { $_ -match $script:UpscaleHostFilePattern -and [int]$Matches[1] -gt $script:UpscaleCensusBaseCycle -and [int]$Matches[1] -le $cycle })
+                if ($named.Count -lt -$delta) { $range = $null }
+            }
             if ($range -and $delta -ge $range[0] -and $delta -le $range[1]) { $exceptions += "${type}:$delta" }
             else { $bad += "${type}:$delta" }
         }
@@ -286,19 +295,23 @@ function Assert-AddonUpscaleCreate($addon, $caseName) {
     if ($null -eq $addon) { throw "${caseName}: no add-on log" }
     $all = @($addon)
     $route = @($all | Where-Object { $_ -match '\bevent=addon_upscale_route\b' })
-    if ($route.Count -ne 1 -or $route[0] -notmatch '\bevent=addon_upscale_route route=ngx_in_process init=NVNGXDx11InputInit init_result=1 dlss_enabled=0 upscaler=fsr22 overlay_menu=1 hooks_before=0 render=320x180 display=640x360 size_source=c1_constant$') {
+    $probeName = if ($AddonUpscaler) { $AddonUpscaler } else { 'fsr22' }
+    $probeNgx = if ($probeName -like 'dlss*') { '1' } else { '0' }
+    if ($route.Count -ne 1 -or $route[0] -notmatch "\bevent=addon_upscale_route route=ngx_in_process init=NVNGXDx11InputInit init_result=1 dlss_enabled=$probeNgx upscaler=$probeName overlay_menu=1 hooks_before=0 render=320x180 display=640x360 size_source=c1_constant$") {
         throw "${caseName}: expected exactly one valid addon_upscale_route line (init_result=1 hooks_before=0 fsr22 overlay_menu=1), saw $($route.Count): $($route -join ' | ')"
     }
     $creates = @($all | Where-Object { $_ -match '\bevent=addon_upscale_create\b' })
     $cycles = @($all | Where-Object { $_ -match '\bevent=addon_upscale_cycle\b' })
     if ($cycles.Count -ne 0) { throw "${caseName}: $($cycles.Count) addon_upscale_cycle error line(s); first: $($cycles[0])" }
     $control = @($creates | Where-Object { $_ -match '\bcontrol=zero_output\b' })
-    if ($control.Count -ne 1 -or $control[0] -notmatch '\bevent=addon_upscale_create result=error control=zero_output backend=fsr22 out=0x0 reason=zero_output_size create_result=-?\d+ core_feature_inited=[01]$') {
+    # The NGX DLSS features refuse 0x0 themselves; the other backends accept it and the add-on rejects it. init_failed is no control.
+    $controlReason = if ($AddonUpscaler -like 'dlss*') { 'feature_not_inited' } else { 'zero_output_size' }
+    if ($control.Count -ne 1 -or $control[0] -notmatch "\bevent=addon_upscale_create result=error control=zero_output backend=$probeName out=0x0 reason=$controlReason create_result=-?\d+ core_feature_inited=[01]$") {
         throw "${caseName}: expected exactly one negative-control line (result=error control=zero_output out=0x0), saw $($control.Count): $($control -join ' | ')"
     }
     $main = @($creates | Where-Object { $_ -notmatch '\bcontrol=zero_output\b' })
     if ($main.Count -ne 1) { throw "${caseName}: expected exactly one main addon_upscale_create line, saw $($main.Count): $($main -join ' | ')" }
-    if ($main[0] -notmatch '\bevent=addon_upscale_create result=ok backend=fsr22 cycles=100 handles_before=(\d+) handles_after=(\d+) hooks_installed=0 route=ngx_in_process render=320x180 display=640x360 warmup_cycles=30 handles_init=(\d+) handles_cycle1=(\d+) hooks_before=0 private_kb_before=(\d+) private_kb_after=(\d+) elapsed_ms=(\d+)$') {
+    if ($main[0] -notmatch "\bevent=addon_upscale_create result=ok backend=$probeName cycles=100 handles_before=(\d+) handles_after=(\d+) hooks_installed=0 route=ngx_in_process render=320x180 display=640x360 warmup_cycles=30 handles_init=(\d+) handles_cycle1=(\d+) hooks_before=0 private_kb_before=(\d+) private_kb_after=(\d+) elapsed_ms=(\d+)$") {
         throw "${caseName}: main line is not result=ok backend=fsr22 cycles=100 hooks_installed=0 render=320x180 display=640x360 warmup_cycles=30: $($main[0])"
     }
     $before = [int]$Matches[1]; $after = [int]$Matches[2]; $init = [int]$Matches[3]; $cycle1 = [int]$Matches[4]; $privBefore = [long]$Matches[5]; $privAfter = [long]$Matches[6]; $elapsed = [long]$Matches[7]
@@ -311,7 +324,14 @@ function Assert-AddonUpscaleCreate($addon, $caseName) {
     $addonArray = @($addon)
     $routeIndex = [array]::IndexOf($addonArray, $route[0]); $controlIndex = [array]::IndexOf($addonArray, $control[0]); $mainIndex = [array]::IndexOf($addonArray, $main[0])
     if ($routeIndex -lt 0 -or $controlIndex -le $routeIndex -or $mainIndex -le $controlIndex) { throw "${caseName}: addon_upscale lines are not ordered route < control < ok" }
-    Write-Output "ADDON_UPSCALE_CREATE case=$caseName backend=fsr22 cycles=100 handles_before=$before handles_after=$after handles_init=$init handles_cycle1=$cycle1 mode=$mode excluded_driver=$($script:UpscaleDriverModules -join ',')($($script:UpscaleDriverTypes -join ',')) driver_threads_delta=$($leak.DriverDelta) driver_growth_steps=$($leak.DriverSteps) driver_max_step=$($leak.DriverMaxStep) host_exceptions=$($leak.Exceptions) warmup_cycles=30 hooks_installed=0 control_zero_output=error private_kb_before=$privBefore private_kb_after=$privAfter elapsed_ms=$elapsed status=pass"
+    if ($AddonUpscaler) {
+        # E1.14b: each of the 100 cycles brought the bridge up and tore it down, and the negative control once more.
+        $released = @($all | Where-Object { $_ -match '\bevent=addon_upscale_bridge phase=release\b' })
+        $bad = @($released | Where-Object { $_ -notmatch "\bidle=ok .* device_refs=(\d+) queue_refs=0$" -or [int]$Matches[1] -gt $script:UpscaleBridgeMaxDeviceRefs[$probeName] })
+        if ($released.Count -ne 101 -or $bad.Count) { throw "${caseName}: expected 101 clean bridge teardowns, saw $($released.Count), $($bad.Count) not clean: $($bad | Select-Object -First 1)" }
+        if (@($all | Where-Object { $_ -match '\bevent=addon_upscale_bridge phase=ready\b.* adapter_match=1 system_prologues_changed=0 vendor_exports=\d+ vendor_exports_patched=0$' }).Count -ne 1) { throw "${caseName}: expected one clean bridge ready line" }
+    }
+    Write-Output "ADDON_UPSCALE_CREATE case=$caseName backend=$probeName cycles=100 handles_before=$before handles_after=$after handles_init=$init handles_cycle1=$cycle1 mode=$mode excluded_driver=$($script:UpscaleDriverModules -join ',')($($script:UpscaleDriverTypes -join ',')) driver_threads_delta=$($leak.DriverDelta) driver_growth_steps=$($leak.DriverSteps) driver_max_step=$($leak.DriverMaxStep) host_exceptions=$($leak.Exceptions) warmup_cycles=30 hooks_installed=0 control_zero_output=error private_kb_before=$privBefore private_kb_after=$privAfter elapsed_ms=$elapsed status=pass"
 }
 
 # E1.11c upscale-create handle census rule (see Test-UpscaleHandleCensus).
@@ -320,7 +340,16 @@ $script:UpscaleCensusCheckCycles = @(80, 90, 100)
 $script:UpscaleDriverModules = @('nvwgf2umx.dll')
 $script:UpscaleDriverTypes = @('Thread', 'Semaphore', 'Timer')
 # type = @(lowest, highest) allowed difference; each was also seen with no feature created (control runs) or is a release by the host.
-$script:UpscaleHostExceptions = @{ 'IoCompletion' = @(0, 1); 'Thread' = @(-2, 0); 'ALPC_Port' = @(-8, 0) }
+# E1.14b, decreases of one seen in the host, never growth: Event = a handle that exists at process start is closed about 26 s after
+# the first cycle and a thread-pool Event/IoCompletion pair appears earlier or later than the base cycle 30 (runs 145422, 012626:
+# cycle 43, cancels out; 193259, 194426, 194903 with the E1.14a add-on: cycle 29, leaves -1). File = NVIDIA ShadowPlay reopens
+# C:\ProgramData\NVIDIA_Corporation\ShadowPlay\CaptureCore.log (census_file line, run 203707; -1 in run 201428).
+$script:UpscaleHostExceptions = @{ 'IoCompletion' = @(0, 1); 'Thread' = @(-2, 0); 'ALPC_Port' = @(-8, 0); 'Event' = @(-1, 0); 'File' = @(-1, 0) }
+$script:UpscaleHostFilePattern = '\bevent=addon_upscale_census_file cycle=(\d+) handle=0x[0-9A-F]+ target=\S*\\NVIDIA_Corporation\\ShadowPlay\\CaptureCore\.log$'
+# E1.14b, bridge backends only: the D3D12 and NGX D3D12 thread pools shrink while the cycles run, so these types are lower at
+# cycles 80 to 100 than at the base cycle 30 (runs 190955, 191604, 201428, 202038, 204501: down to -6 Event, -5 Thread, -1 Semaphore,
+# -1 Timer). Only decreases are accepted; a growth smaller than the decrease of its type stays hidden.
+$script:UpscaleBridgeHostExceptions = @{ 'Event' = @(-6, 0); 'Thread' = @(-5, 0); 'Semaphore' = @(-1, 0); 'Timer' = @(-1, 0) }
 $script:UpscaleHandleTransient = 4
 # Legitimate driver growth is a one-off step. All censuses of 2026-12-21 (including the runs with no feature): steps at cycles 1 to 6,
 # 11, 15 and, inside the window 31..100, never more than one step per run (191955 cycle 68, 214017 cycle 79, 214633 cycle 40); ALPC_Port
@@ -359,8 +388,16 @@ $script:UpscaleThresholds = @{
     dlss  = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
     dlssd = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
     xess  = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
+    fsr21_12 = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
+    fsr22_12 = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
+    ffx_12   = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
+    xess_12  = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
+    dlss_12  = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
+    dlssd_12 = @{ MadMin = 0.00015; MadMax = 0.02; Margin = 1.10; ControlStd = 0.005; ControlMean = 0.01 }
 }
 $script:UpscaleMinDistinctValues = 8
+# E1.14b: references the D3D12 device may keep after the bridge teardown, per backend (measured, see the worker report).
+$script:UpscaleBridgeMaxDeviceRefs = @{ fsr21_12 = 0; fsr22_12 = 0; ffx_12 = 0; xess_12 = 0; dlss_12 = 0; dlssd_12 = 0 }
 $script:UpscaleFollowSampleAfter = 30
 # E1.11c: state groups the sentinels must hold before a probed section (names of AddonD3D11State::Capture).
 $script:UpscaleSentinelGroups = @('ia_layout', 'ia_vb', 'ia_ib', 'ia_topology', 'vs', 'ps', 'cs', 'cs_uav', 'so_target', 'rs_state', 'viewport',
@@ -387,7 +424,8 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     $backend = if ($AddonUpscaler) { $AddonUpscaler } else { 'fsr22' }
     $limits = $script:UpscaleThresholds[$backend]
     # DLSS / DLSSD live inside the host's NGX: the demo shuts NGX down before it destroys its swapchain, so they are released there.
-    $releaseExpected = if ($backend -eq 'dlss' -or $backend -eq 'dlssd') { 'host_ngx_shutdown' } else { 'destroy_swapchain' }
+    $bridge = $backend -like '*_12'
+    $releaseExpected = if ($backend -match '^dlssd?(_12)?$') { 'host_ngx_shutdown' } else { 'destroy_swapchain' }
     $hookLines = @($all | Where-Object { $_ -match '\bevent=addon_ngx_shutdown_hook\b' })
     if ($releaseExpected -eq 'destroy_swapchain') {
         if ($hookLines.Count -ne 0) { throw "${caseName}: the NGX shutdown of the host is hooked for backend $backend" }
@@ -429,19 +467,23 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     }
     else {
         if ($backendLines.Count -ne $features.Count + 1) { throw "${caseName}: $($backendLines.Count) addon_upscale_backend line(s) for $($features.Count) creation(s) plus the control" }
-        $presetExpected = switch ($AddonUpscaler) { 'dlss' { if ($AddonDlssPreset) { $AddonDlssPreset } else { 'default' } } 'dlssd' { 'default' } default { 'none' } }
+        $presetExpected = switch ($AddonUpscaler) { 'dlss' { if ($AddonDlssPreset) { $AddonDlssPreset } else { 'default' } } 'dlss_12' { if ($AddonDlssPreset) { $AddonDlssPreset } else { 'default' } } 'dlssd' { 'default' } 'dlssd_12' { 'default' } default { 'none' } }
         $modulePattern = switch ($AddonUpscaler) {
             'xess' { '^libxess_dx11\.dll$' }
-            'dlss' { '^(nvngx_dlss\.dll|[^+ ]+\.bin)(\+(nvngx_dlss\.dll|[^+ ]+\.bin))*$' }
-            'dlssd' { '^(nvngx_dlssd\.dll|[^+ ]+\.bin)(\+(nvngx_dlssd\.dll|[^+ ]+\.bin))*$' }
+            'xess_12' { '^libxess\.dll$' }
+            'ffx_12' { '^amd_fidelityfx_(upscaler|loader)_dx12\.dll$' }
+            { $_ -eq 'dlss' -or $_ -eq 'dlss_12' } { '^(nvngx_dlss\.dll|[^+ ]+\.bin)(\+(nvngx_dlss\.dll|[^+ ]+\.bin))*$' }
+            { $_ -eq 'dlssd' -or $_ -eq 'dlssd_12' } { '^(nvngx_dlssd\.dll|[^+ ]+\.bin)(\+(nvngx_dlssd\.dll|[^+ ]+\.bin))*$' }
             default { '^OptiScaler\.addon64$' }
         }
+        $versionPattern = switch ($AddonUpscaler) { 'fsr21_12' { '^2\.1\.' } 'fsr22_12' { '^2\.2\.' } 'fsr22' { '^2\.2\.' } default { $null } }
         $backendVersion = $null
         foreach ($line in $backendLines) {
             if ($line -notmatch '\bevent=addon_upscale_backend frame=(\d+) requested=(\S+) actual=(\S+) version=(\d+\.\d+\.\d+) preset=(\S+) module=(\S+) result=(\S+)$') { throw "${caseName}: malformed addon_upscale_backend: $line" }
             $bl = @($Matches[0..7])
             if ($bl[2] -ne $AddonUpscaler -or $bl[3] -ne $AddonUpscaler -or $bl[7] -ne 'ok') { throw "${caseName}: backend requested=$($bl[2]) actual=$($bl[3]) result=$($bl[7]), expected $AddonUpscaler and ok" }
             if ($bl[4] -eq '0.0.0') { throw "${caseName}: backend version=0.0.0 (not read from the live backend)" }
+            if ($versionPattern -and $bl[4] -notmatch $versionPattern) { throw "${caseName}: backend version=$($bl[4]) is not the family of $AddonUpscaler" }
             if ($backendVersion -and $bl[4] -ne $backendVersion) { throw "${caseName}: backend version differs between creations ($backendVersion and $($bl[4]))" }
             $backendVersion = $bl[4]
             if ($bl[5] -cne $presetExpected) { throw "${caseName}: backend preset=$($bl[5]), expected $presetExpected" }
@@ -452,7 +494,7 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     # E1.14a (D14): DLSSD runs on the demo's real guides: one line per creation that reached a sampled frame, each guide readable,
     # not constant and finite, at least render sized, with the matrices.
     $guideLines = @($all | Where-Object { $_ -match '\bevent=addon_upscale_dlssd_guides\b' })
-    if ($AddonUpscaler -ne 'dlssd') {
+    if ($AddonUpscaler -ne 'dlssd' -and $AddonUpscaler -ne 'dlssd_12') {
         if ($guideLines.Count -ne 0) { throw "${caseName}: addon_upscale_dlssd_guides without the dlssd backend" }
     }
     else {
@@ -521,6 +563,40 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     if ($handlesBefore -le 0 -or $handlesAfter -le 0) { throw "${caseName}: handle counts are trivial (before=$handlesBefore after=$handlesAfter)" }
     $release = @($all | Where-Object { $_ -match '\bevent=addon_upscale_release\b' })
     if ($release.Count -ne 1 -or $release[0] -notmatch "\bevent=addon_upscale_release reason=$releaseExpected " + 'features=1 handles_after=\d+ hooks_installed=0 elapsed_ms=\d+$') { throw "${caseName}: expected exactly one addon_upscale_release at $releaseExpected with hooks_installed=0, saw $($release.Count): $($release -join ' | ')" }
+
+    # E1.14b: ffx_12 lists what the DLL offers; the live version must be the listed one at the requested index.
+    $ffxLines = @($all | Where-Object { $_ -match '\bevent=addon_upscale_ffx_versions\b' })
+    $ffxText = ''
+    if ($AddonUpscaler -ne 'ffx_12') {
+        if ($ffxLines.Count -ne 0) { throw "${caseName}: addon_upscale_ffx_versions without the ffx_12 backend" }
+    }
+    else {
+        if ($ffxLines.Count -ne 1 -or $ffxLines[0] -notmatch '\bevent=addon_upscale_ffx_versions count=(\d+) names=(\S+) requested_index=(-?\d+) used_index=(\d+)$') { throw "${caseName}: expected one addon_upscale_ffx_versions line, saw $($ffxLines.Count): $($ffxLines -join ' | ')" }
+        $names = @($Matches[2] -split ',')
+        $wanted = if ($AddonFfxVersion) { [int]$AddonFfxVersion } else { 0 }
+        if ([int]$Matches[1] -ne $names.Count -or [int]$Matches[4] -ne $wanted -or $wanted -ge $names.Count) { throw "${caseName}: ffx version index $wanted not used (count=$($Matches[1]) used_index=$($Matches[4])): $($ffxLines[0])" }
+        if ($names[$wanted] -notmatch [regex]::Escape($backendVersion)) { throw "${caseName}: live version $backendVersion is not the listed one at index $wanted ($($names[$wanted]))" }
+        $ffxText = " ffx_versions=$($names -join ';') ffx_index=$wanted"
+    }
+    # E1.14b: the bridge reports its D3D12 objects once and its teardown once, before the add-on's release line: GPU idle, NGX on
+    # D3D12 shut down when it was used, nothing patched, and no reference left on the queue or the device.
+    $bridgeLines = @($all | Where-Object { $_ -match '\bevent=addon_upscale_bridge\b' })
+    $bridgeText = ''
+    if (-not $bridge) {
+        if ($bridgeLines.Count -ne 0) { throw "${caseName}: $($bridgeLines.Count) addon_upscale_bridge line(s) for a native backend" }
+    }
+    else {
+        if ($bridgeLines.Count -ne 2) { throw "${caseName}: expected one bridge ready and one bridge release line, saw $($bridgeLines.Count): $($bridgeLines -join ' | ')" }
+        if ($bridgeLines[0] -notmatch '\bevent=addon_upscale_bridge phase=ready frame=1 api=d3d12 device=0x([0-9A-F]+) queue=0x([0-9A-F]+) adapter_match=1 system_prologues_changed=0 vendor_exports=(\d+) vendor_exports_patched=0$') { throw "${caseName}: bridge ready line is not adapter_match=1 with nothing patched: $($bridgeLines[0])" }
+        $exports = [int]$Matches[3]
+        if (($AddonUpscaler -eq 'xess_12' -or $AddonUpscaler -eq 'ffx_12') -and $exports -le 0) { throw "${caseName}: the vendor DLL exports were not measured" }
+        $ngxExpected = if ($AddonUpscaler -like 'dlss*') { '1' } else { '0' }
+        if ($bridgeLines[1] -notmatch "\bevent=addon_upscale_bridge phase=release idle=ok deferred=(\d+) ngx_d3d12_shutdown=$ngxExpected device_refs=(\d+) queue_refs=0$") { throw "${caseName}: bridge release line is not idle=ok ngx_d3d12_shutdown=$ngxExpected queue_refs=0: $($bridgeLines[1])" }
+        $deviceRefs = [int]$Matches[2]
+        if ($deviceRefs -gt $script:UpscaleBridgeMaxDeviceRefs[$AddonUpscaler]) { throw "${caseName}: the D3D12 device still has $deviceRefs references after the teardown (at most $($script:UpscaleBridgeMaxDeviceRefs[$AddonUpscaler]) for $AddonUpscaler)" }
+        if ([array]::IndexOf($all, $bridgeLines[1]) -ge [array]::IndexOf($all, $release[0])) { throw "${caseName}: the bridge was torn down after the add-on release line" }
+        $bridgeText = " bridge=d3d12 vendor_exports=$exports device_refs=$deviceRefs"
+    }
 
     $samples = @($all | Where-Object { $_ -match '\bevent=addon_upscale result=' })
     $followFrames = @()
@@ -668,5 +744,5 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     }
     $f = { param($v) ([double]$v).ToString('0.######', $inv) }
     $quality = if ($measured) { "quality=measured bilinear_mad=$(& $f $madMin)..$(& $f $madMax) dlss_mad=$(& $f $dlssMin)..$(& $f $dlssMax)" } else { "quality=not_measured quality_reason=format_$format written=checked" }
-    Write-Output "ADDON_UPSCALE_EVAL case=$caseName backend=$backend sizes=$($addonSizes -join '/') features=$($features.Count) create_flags=0x$($flags.ToString('X')) evaluates=$total failures=0 samples=$($samples.Count) $quality distinct_min=$distinctMin discrimination=$(if ($strict) { "contrast_frames=$contrastFrames,min_ratio=$(if ($ratioMin -eq [double]::MaxValue) { 'inf' } else { & $f $ratioMin }),margin=$($limits.Margin)" } else { 'not_applied' }) control_stddev_max=$(& $f $stdMax) control_mean_error=$(& $f $meanError) thresholds=mad($($limits.MadMin),$($limits.MadMax)),stddev<$($limits.ControlStd),mean<$($limits.ControlMean) handles_before=$handlesBefore handles_after=$handlesAfter hooks_installed=0 release=$releaseExpected state_probes=$($states.Count) state_changed=none restore=$restore sentinel=$sentinel window_binds=$windowCount$backendText status=pass"
+    Write-Output "ADDON_UPSCALE_EVAL case=$caseName backend=$backend sizes=$($addonSizes -join '/') features=$($features.Count) create_flags=0x$($flags.ToString('X')) evaluates=$total failures=0 samples=$($samples.Count) $ffxText$bridgeText $quality distinct_min=$distinctMin discrimination=$(if ($strict) { "contrast_frames=$contrastFrames,min_ratio=$(if ($ratioMin -eq [double]::MaxValue) { 'inf' } else { & $f $ratioMin }),margin=$($limits.Margin)" } else { 'not_applied' }) control_stddev_max=$(& $f $stdMax) control_mean_error=$(& $f $meanError) thresholds=mad($($limits.MadMin),$($limits.MadMax)),stddev<$($limits.ControlStd),mean<$($limits.ControlMean) handles_before=$handlesBefore handles_after=$handlesAfter hooks_installed=0 release=$releaseExpected state_probes=$($states.Count) state_changed=none restore=$restore sentinel=$sentinel window_binds=$windowCount$backendText status=pass"
 }

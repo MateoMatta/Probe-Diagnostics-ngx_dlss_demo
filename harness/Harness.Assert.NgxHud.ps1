@@ -60,7 +60,12 @@
         # E1.10: minimal core init. core-init requires it; every other case must show no core_init / core_shutdown event (env var unset).
         $addonCoreLines = if ($null -eq $addonOn) { @() } else { @($addonOn | Where-Object { $_ -match '\bevent=core_(init|shutdown)\b' }) }
         if ($case.Name -eq 'core-init') { Assert-AddonCoreInit $addon $caseDirectory $case.Name }
-        elseif ($case.Name -in @('upscale-create', 'upscale-eval') -or $AddonUpscaleActive) { Assert-AddonCoreInit $addonOn $caseDirectory $case.Name }
+        elseif ($case.Name -in @('upscale-create', 'upscale-eval') -or $AddonUpscaleActive) {
+            # E1.14b: the 0x0 negative control of the create case makes NGX DLSS / DLSS-RR on D3D12 log these two error lines.
+            $allowedCoreError = $null
+            if ($case.Name -eq 'upscale-create' -and $AddonUpscaler -in @('dlss_12', 'dlssd_12')) { $allowedCoreError = '\[E\] (DLSSD?FeatureDx12::\S+ _CreateFeature result: BAD00002|NVSDK_NGX_D3D11_CreateFeature CreateFeature failed)' }
+            Assert-AddonCoreInit $addonOn $caseDirectory $case.Name $allowedCoreError
+        }
         elseif ($addonCoreLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonCoreLines.Count) core_init/core_shutdown events with OPTISCALER_ADDON_CORE_INIT unset" }
         # E1.11a: native FSR 2.2 DX11 create/release in the add-on. upscale-create requires it; every other case must show no addon_upscale_* event.
         $addonUpscaleLines = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=addon_upscale_(route|create|cycle|handles|census[a-z_]*)\b' }) }

@@ -29,7 +29,7 @@ param(
     [string]$MediaPath = '',
     [string]$OutputPath = '',
     [string]$ReplayDir = '',
-    [ValidateRange(8, 120)][int]$SecondsPerCase = 12,
+    [ValidateRange(8, 400)][int]$SecondsPerCase = 12,
     [switch]$ShaderBindingsOnly,
     [switch]$OverlapOnly,
     [switch]$IdentityOnly,
@@ -127,7 +127,11 @@ param(
     # E1.14a (only with -AddonUpscaleEvalOnly): native DX11 backend of the add-on's feature (OPTISCALER_ADDON_UPSCALER) and DLSS render
     # preset A..O (OPTISCALER_ADDON_DLSS_PRESET). Without -AddonUpscaler the variable is unset (FSR 2.2, log as before). Every
     # creation must then log addon_upscale_backend with actual = requested: a fallback never passes.
-    [ValidateSet('', 'fsr22', 'fsr31', 'dlss', 'dlssd', 'xess')][string]$AddonUpscaler = '',
+    # E1.14b: fsr21_12 ... dlssd_12 run the backend on D3D12 through OptiScaler's D3D11 -> D3D12 bridge; they are also accepted with
+    # -AddonUpscaleCreateOnly (100 cycles of the whole bridge, with the handle census). -AddonFfxVersion (ffx_12 only) is the index
+    # in the version list of the FFX DLL (OPTISCALER_ADDON_FFX_INDEX; the list is logged as addon_upscale_ffx_versions).
+    [ValidateSet('', 'fsr22', 'fsr31', 'dlss', 'dlssd', 'xess', 'fsr21_12', 'fsr22_12', 'ffx_12', 'xess_12', 'dlss_12', 'dlssd_12')][string]$AddonUpscaler = '',
+    [ValidatePattern('^[0-9]?$')][string]$AddonFfxVersion = '',
     [ValidatePattern('^[A-O]?$')][string]$AddonDlssPreset = '',
     # E1.14a (D12-D14): -AddonUpscaler dlssd also sets OPTISCALER_DEMO_DLSSD_GUIDES=1 (the demo publishes its G-buffer). The control
     # -AddonDlssdNoGuides leaves it unset and must FAIL with missing_dlssd_inputs.

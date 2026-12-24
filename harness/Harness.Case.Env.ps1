@@ -94,8 +94,11 @@
         if ($AddonDlssPreset) { $dlssPreset = $AddonDlssPreset }
         [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_DLSS_PRESET', $dlssPreset, 'Process')
         $dlssdGuides = $null
-        if ($AddonUpscaler -eq 'dlssd' -and -not $AddonDlssdNoGuides) { $dlssdGuides = '1' }
+        if (($AddonUpscaler -eq 'dlssd' -or $AddonUpscaler -eq 'dlssd_12') -and -not $AddonDlssdNoGuides) { $dlssdGuides = '1' }
         [Environment]::SetEnvironmentVariable('OPTISCALER_DEMO_DLSSD_GUIDES', $dlssdGuides, 'Process')
+        $ffxIndex = $null
+        if ($AddonFfxVersion) { $ffxIndex = $AddonFfxVersion }
+        [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_FFX_INDEX', $ffxIndex, 'Process')
         $dlssdForce = $null
         if ($AddonDlssdForce) { $dlssdForce = '1' }
         [Environment]::SetEnvironmentVariable('OPTISCALER_ADDON_DLSSD_DX11_FORCE', $dlssdForce, 'Process')

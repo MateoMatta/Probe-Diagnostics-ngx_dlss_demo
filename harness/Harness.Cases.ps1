@@ -5,10 +5,12 @@ $caseData = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'cas
 $cases = @($caseData.Base)
 if (($AddonUpscaleCreateControl -or $AddonUpscaleCreateLeak) -and (-not $AddonUpscaleCreateOnly -or ($AddonUpscaleCreateControl -and $AddonUpscaleCreateLeak))) { throw '-AddonUpscaleCreateControl / -AddonUpscaleCreateLeak need -AddonUpscaleCreateOnly and exclude each other' }
 if ($AddonUpscaleActive -and $AddonUpscaleCreateOnly) { throw '-AddonUpscaleActive cannot be combined with -AddonUpscaleCreateOnly' }
-if (($AddonUpscaler -or $AddonDlssPreset) -and -not $AddonUpscaleEvalOnly) { throw '-AddonUpscaler / -AddonDlssPreset need -AddonUpscaleEvalOnly' }
-if ($AddonDlssPreset -and $AddonUpscaler -ne 'dlss') { throw '-AddonDlssPreset needs -AddonUpscaler dlss' }
+$bridgeUpscaler = $AddonUpscaler -like '*_12'
+if (($AddonUpscaler -or $AddonDlssPreset) -and -not $AddonUpscaleEvalOnly -and -not ($bridgeUpscaler -and $AddonUpscaleCreateOnly)) { throw '-AddonUpscaler / -AddonDlssPreset need -AddonUpscaleEvalOnly (a *_12 backend also takes -AddonUpscaleCreateOnly)' }
+if ($AddonFfxVersion -and $AddonUpscaler -ne 'ffx_12') { throw '-AddonFfxVersion needs -AddonUpscaler ffx_12' }
+if ($AddonDlssPreset -and $AddonUpscaler -ne 'dlss' -and $AddonUpscaler -ne 'dlss_12') { throw '-AddonDlssPreset needs -AddonUpscaler dlss or dlss_12' }
 if ($AddonDlssdForce -and $AddonUpscaler -ne 'dlssd') { throw '-AddonDlssdForce needs -AddonUpscaler dlssd' }
-if ($AddonDlssdNoGuides -and $AddonUpscaler -ne 'dlssd') { throw '-AddonDlssdNoGuides needs -AddonUpscaler dlssd' }
+if ($AddonDlssdNoGuides -and $AddonUpscaler -ne 'dlssd' -and $AddonUpscaler -ne 'dlssd_12') { throw '-AddonDlssdNoGuides needs -AddonUpscaler dlssd' }
 if (($AddonUpscaleStateSentinel -or $AddonUpscaleStateNoRestore -or $AddonUpscaleInjectFailure) -and -not ($AddonUpscaleActive -or $AddonUpscaleEvalOnly)) {
     throw '-AddonUpscaleStateSentinel / -AddonUpscaleStateNoRestore / -AddonUpscaleInjectFailure need -AddonUpscaleActive or -AddonUpscaleEvalOnly'
 }
