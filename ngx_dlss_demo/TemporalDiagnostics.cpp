@@ -974,6 +974,11 @@ void log_frame_pacing(unsigned limit, int64_t intervalNs)
 
 // E1.2 (A1): DemoMain reports that DLSS was requested but unavailable and the demo fell back to temporal AA.
 // V2 fails any case that contains this line.
+void log_line(const char* text)
+{
+    logger().write("%s", text);
+}
+
 void log_aa_fallback(const char* from, const char* to)
 {
     logger().write("event=aa_fallback from=%s to=%s status=error", from, to);
@@ -5669,6 +5674,13 @@ void finish_taa_influence_test(nvrhi::IDevice* device)
                    valid ? "pass" : "error");
 }
 
+void log_dlss_optimal_query(unsigned result, const unsigned before[3], const unsigned after[3], int qualityBefore, int qualityAfter)
+{
+    logger().write("event=ngx_dx11_optimal_query result=0x%08X width_before=%u out_before=%ux%u width_after=%u out_after=%ux%u "
+                   "quality_before=%d quality_after=%d",
+                   result, before[0], before[1], before[2], after[0], after[1], after[2], qualityBefore, qualityAfter);
+}
+
 void log_dlss_eval_contract(const DlssEvalContract& contract, const donut::engine::IView* view)
 {
     auto& log = logger();
@@ -6150,6 +6162,99 @@ void verify_dlss_output_test(ID3D11DeviceContext* context, ID3D11Resource* outpu
               static_cast<unsigned long long>(after.sentinel), static_cast<unsigned long long>(after.nonfinite),
               static_cast<unsigned long long>(after.nonzero), valid ? "pass" : "error",
               static_cast<unsigned long long>(after.sentinelRgb));
+}
+
+namespace
+{
+    unsigned s_hashEvaluate = 0;
+
+    bool output_hash_enabled()
+    {
+        static const bool enabled = [] {
+            wchar_t value[8] {};
+            return GetEnvironmentVariableW(L"OPTISCALER_DEMO_OUTPUT_HASH", value, 8) == 1 && value[0] == L'1';
+        }();
+        return enabled;
+    }
+
+    void write_texture_hash(ID3D11DeviceContext* context, ID3D11Resource* resource, const char* event, unsigned x, unsigned y,
+        unsigned width, unsigned height)
+    {
+        ComPtr<ID3D11Texture2D> texture, staging;
+        ComPtr<ID3D11Device> device;
+        D3D11_TEXTURE2D_DESC desc {};
+        if (resource && SUCCEEDED(resource->QueryInterface(IID_PPV_ARGS(&texture))))
+            texture->GetDesc(&desc);
+        unsigned bytes = 0;
+        switch (desc.Format)
+        {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            bytes = 8;
+            break;
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            bytes = 4;
+            break;
+        default:
+            break;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped {};
+        bool read = false;
+        if (bytes != 0 && desc.SampleDesc.Count == 1)
+        {
+            context->GetDevice(&device);
+            D3D11_TEXTURE2D_DESC copy = desc;
+            copy.Usage = D3D11_USAGE_STAGING;
+            copy.BindFlags = 0;
+            copy.MiscFlags = 0;
+            copy.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (SUCCEEDED(device->CreateTexture2D(&copy, nullptr, &staging)))
+            {
+                context->CopyResource(staging.Get(), texture.Get());
+                read = SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+            }
+        }
+        if (width == 0)
+        {
+            width = desc.Width;
+            height = desc.Height;
+        }
+        uint64_t hash = 0;
+        if (read && x + width <= desc.Width && y + height <= desc.Height)
+        {
+            hash = 1469598103934665603ull;
+            for (unsigned row = 0; row < height; ++row)
+            {
+                const uint8_t* data = static_cast<const uint8_t*>(mapped.pData) +
+                    static_cast<size_t>(y + row) * mapped.RowPitch + static_cast<size_t>(x) * bytes;
+                for (size_t i = 0; i < static_cast<size_t>(width) * bytes; ++i)
+                    hash = (hash ^ data[i]) * 1099511628211ull;
+            }
+        }
+        if (read)
+            context->Unmap(staging.Get(), 0);
+        logger().write("event=%s frame=%u hash=%016llX width=%u height=%u format=%u status=%s", event, s_hashEvaluate,
+                       static_cast<unsigned long long>(hash), width, height, static_cast<unsigned>(desc.Format),
+                       hash != 0 ? "ok" : "error");
+    }
+}
+
+void log_dlss_output_hash(ID3D11DeviceContext* context, ID3D11Resource* output, unsigned x, unsigned y, unsigned width,
+    unsigned height)
+{
+    if (!output_hash_enabled())
+        return;
+    ++s_hashEvaluate;
+    const unsigned f = s_hashEvaluate;
+    if (f != 120 && f != 240 && f != 480 && f != 960 && f != 1920)
+        return;
+    write_texture_hash(context, output, "demo_dlss_output", x, y, width, height);
 }
 
 void verify_dlss_consumer(nvrhi::IDevice* device, nvrhi::ITexture* source, nvrhi::ITexture* target)

@@ -44,6 +44,9 @@
 
 #if !__linux__
 #include <nvapi.h>
+#if defined(_WIN32) && USE_DX11
+#include "DebugLayers.h"
+#endif
 #endif
 
 #if defined(_WIN32) && USE_DX11
@@ -101,6 +104,9 @@ using namespace donut::render;
 #include <NGXWrapper.h>
 #include "FramePacer.h"
 #include "TemporalDiagnostics.h"
+#if USE_DX11
+#include "ReferenceImage.h"
+#endif
 
 #if USE_VK
 #include <vulkan/vulkan.h>
@@ -886,6 +892,7 @@ public:
     virtual void SceneUnloading() override
     {
 #if USE_DX11
+        reference_image::Reset();
         m_DiagnosticObjects = {};
         m_DiagnosticObjectFrame = 0;
         m_DiagnosticResetFrame = 0;
@@ -2434,6 +2441,38 @@ public:
         m_CommandList->close();
         GetDevice()->executeCommandList(m_CommandList);
 
+#if USE_DX11
+        // E1.14e1 step Q (off unless OPTISCALER_DEMO_REFERENCE is set): supersampled reference of the frame just upscaled.
+        // Runs after the frame was submitted and before AdvanceFrame, so the camera matrices are still this frame's.
+        if (reference_image::Requested() && GetDevice()->getGraphicsAPI() == nvrhi::GraphicsAPI::D3D11 &&
+            m_ui.AntiAliasingMode == UIData::AntiAliasingMode::DLSS && preTonemapping)
+        {
+            const auto view = std::dynamic_pointer_cast<PlanarView, IView>(m_View);
+            reference_image::Frame reference;
+            reference.inputColor = preResolveColor;
+            reference.inputDepth = m_RenderTargets->m_Depth;
+            reference.inputMotion = m_RenderTargets->m_MotionVectors;
+            reference.output = m_RenderTargets->m_ResolvedColor;
+            reference.renderOffset = renderOffset;
+            reference.renderSize = renderSize;
+            reference.displaySize = m_RenderTargets->m_DisplaySize;
+            reference.jitter = view->GetPixelOffset();
+            reference.view = m_Camera.GetWorldToViewMatrix();
+            reference.previousView = m_CameraPreviousMatrix;
+            reference.projection = view->GetProjectionMatrix(false);
+            reference.cameraPosition = m_Camera.GetPosition();
+            reference.ambientTop = m_AmbientTop;
+            reference.ambientBottom = m_AmbientBottom;
+            reference.opaque = m_OpaqueDrawStrategy.get();
+            reference.transparent = m_ui.EnableTranslucency ? m_TransparentDrawStrategy.get() : nullptr;
+            reference.lights = &m_Scene->Lights;
+            reference.sun = m_SunLight.get();
+            reference.ssao = m_ui.EnableSsao ? &m_ui.SsaoParameters : nullptr;
+            reference.bloomSigma = m_ui.EnableBloom ? m_ui.BloomSigma : 0.f;
+            reference_image::OnEvaluate(GetDevice(), m_ShaderFactory, m_CommonPasses, reference);
+        }
+#endif
+
         if (!m_ui.ScreenshotFileName.empty())
         {
             SaveTextureToFile(GetDevice(), m_CommonPasses.get(), framebufferTexture, nvrhi::ResourceStates::RENDER_TARGET, m_ui.ScreenshotFileName.c_str());
@@ -2448,6 +2487,13 @@ public:
 
     }
 
+#if USE_DX11
+    virtual ~FeatureDemo()
+    {
+        reference_image::Reset(); // its targets must not outlive the device
+    }
+
+#endif
     std::shared_ptr<ShaderFactory> GetShaderFactory()
     {
         return m_ShaderFactory;
@@ -2797,6 +2843,9 @@ int main(int argc, char *argv[])
 #if defined(_WIN32) && USE_DX11
     // E1.7a: must run before the D3D11 device is created so RenderDoc can hook it.
     temporal_diagnostics::renderdoc_init();
+    debug_layers::enable();
+    if (debug_layers::requested())
+        deviceParams.enableDebugRuntime = true;
 #endif
     DeviceManager* deviceManager = DeviceManager::Create(api);
     const char* apiString = nvrhi::utils::GraphicsAPIToString(deviceManager->GetGraphicsAPI());
@@ -2808,6 +2857,10 @@ int main(int argc, char *argv[])
         log::error("Cannot initialize a %s graphics device with the requested parameters", apiString);
         return 1;
     }
+#if defined(_WIN32) && USE_DX11
+    if (api == nvrhi::GraphicsAPI::D3D11)
+        debug_layers::run_control(deviceManager->GetDevice()->getNativeObject(nvrhi::ObjectTypes::D3D11_Device));
+#endif
 
     {
         std::shared_ptr<FeatureDemo> demo = std::make_shared<FeatureDemo>(deviceManager, uiData, useNgxSdkExtApi, deviceParams);
@@ -2841,8 +2894,13 @@ int main(int argc, char *argv[])
 #if defined(_WIN32) && USE_DX11
     temporal_diagnostics::renderdoc_finish();
     temporal_diagnostics::release_diagnostic_hud();
+    if (api == nvrhi::GraphicsAPI::D3D11)
+        debug_layers::prepare_report(deviceManager->GetDevice()->getNativeObject(nvrhi::ObjectTypes::D3D11_Device));
 #endif
     deviceManager->Shutdown();
+#if defined(_WIN32) && USE_DX11
+    debug_layers::finish();
+#endif
 #ifdef _DEBUG
     deviceManager->ReportLiveObjects();
 #endif

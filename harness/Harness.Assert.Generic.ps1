@@ -2,11 +2,17 @@
 # Content: Generic per-case assertions (frame1-mv, status=error, toksvig ...). Original V2 lines 1386-1427 moved as-is (only $PSScriptRoot -> $DemoRoot).
         if ($case.Name -ne 'shader-bindings' -and
             -not @($addon | Where-Object { $_ -match 'event=logger_shutdown dropped=0 file_write_failed=0 .*truncated=0' }).Count) {
-            throw "$($case.Name): missing clean logger shutdown"
+            # An abandoned bridge keeps its D3D12 device, so ReShade never unloads the add-on. Only for a declared injection, and
+            # only with the counters of the moment of abandonment, all zero.
+            $abandoned = @($addon | Where-Object { $_ -match '\bevent=addon_upscale_abandon_summary .* dropped=0 file_write_failed=0 truncated=0$' })
+            if (-not $abandonInjected -or $abandoned.Count -ne 1) { throw "$($case.Name): missing clean logger shutdown" }
+            Write-Output "ABANDON_SHUTDOWN case=$($case.Name) logger_shutdown=missing_expected summary=$($abandoned[0] -replace '^.*event=', '')"
         }
         if ($case.Name -eq 'frame1-mv') { Assert-Frame1Mv $trace $case.Name }
         # E1.2: deny-by-default. Any status=error line fails unless its event is in $script:StatusErrorExceptions (empty).
         $statusErrors = @($trace | Where-Object { $_ -match '\bstatus=error\b' -and -not (Test-StatusErrorException $_) })
+        # Demo test mode render_vary: its own jitter check expects the render size to be the viewport.
+        if ($AddonVisibleDemo -eq 'render_vary') { $statusErrors = @($statusErrors | Where-Object { $_ -notmatch ' event=jitter_projection status=error stage=viewport$' }) }
         if ($statusErrors.Count) { throw "$($case.Name): $($statusErrors.Count) trace line(s) with status=error; first: $($statusErrors[0])" }
         if (@($trace | Where-Object {
             $_ -match 'event=(readback_error|color_readback_error|exposure_readback_error|output_test_error|influence_error|combined_error|stencil_clear_error|taa_binding_error|taa_history_error|taa_influence_error|gpu_sync_error|temporal_parameter_error|multiswap_error|late_addon_error|gbuffer_content_error|gbuffer_reference_error|scene_visible_material_error|scene_mip_error)\b'

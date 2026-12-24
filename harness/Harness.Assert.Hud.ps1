@@ -187,7 +187,7 @@ function Assert-AddonLifecycle($trace, $addon, $lateDirectory, $caseName) {
 # Checks: exactly one core_init line (no error variants) with config=1 state=1 hooks_installed=0 logger=1 and a non-trivial measurement
 # (probes >= 10, iat_entries >= 10), exactly one core_shutdown with hooks_installed=0 logger_closed=1 after it, and the core log file
 # (OptiScaler-Core_<pid>.log) present in the results folder, non-empty, with no error-level line.
-function Assert-AddonCoreInit($addon, $caseDirectory, $caseName, $AllowedCoreErrorPattern = $null) {
+function Assert-AddonCoreInit($addon, $caseDirectory, $caseName, $AllowedCoreErrorPattern = $null, [switch]$NoShutdown) {
     if ($null -eq $addon) { throw "${caseName}: no add-on log" }
     $initLines = @($addon | Where-Object { $_ -match '\bevent=core_init\b' })
     if ($initLines.Count -ne 1) { throw "${caseName}: expected exactly one core_init line, saw $($initLines.Count) (OPTISCALER_ADDON_CORE_INIT unset or init failed): $($initLines -join ' | ')" }
@@ -197,11 +197,12 @@ function Assert-AddonCoreInit($addon, $caseDirectory, $caseName, $AllowedCoreErr
     $ini = $Matches[1]; $probes = [int]$Matches[2]; $iatEntries = [int]$Matches[3]; $coreLogName = $Matches[4]
     if ($probes -lt 10 -or $iatEntries -lt 10) { throw "${caseName}: core_init measurement is trivial (probes=$probes iat_entries=$iatEntries)" }
     $shutdown = @($addon | Where-Object { $_ -match '\bevent=core_shutdown\b' })
-    if ($shutdown.Count -ne 1 -or $shutdown[0] -notmatch '\bevent=core_shutdown hooks_installed=0 changed_prologues=0 changed_iat=0 logger_closed=1$') {
+    if ($NoShutdown) { if ($shutdown.Count -ne 0) { throw "${caseName}: core_shutdown although the bridge was abandoned" } }
+    elseif ($shutdown.Count -ne 1 -or $shutdown[0] -notmatch '\bevent=core_shutdown hooks_installed=0 changed_prologues=0 changed_iat=0 logger_closed=1$') {
         throw "${caseName}: expected exactly one core_shutdown with hooks_installed=0 logger_closed=1, saw $($shutdown.Count): $($shutdown -join ' | ')"
     }
     $initIndex = [array]::IndexOf(@($addon), $initLines[0]); $shutdownIndex = [array]::IndexOf(@($addon), $shutdown[0])
-    if ($initIndex -lt 0 -or $shutdownIndex -le $initIndex) { throw "${caseName}: core_shutdown does not come after core_init" }
+    if ($initIndex -lt 0 -or (-not $NoShutdown -and $shutdownIndex -le $initIndex)) { throw "${caseName}: core_shutdown does not come after core_init" }
     $coreLogs = @(Get-ChildItem -LiteralPath $caseDirectory -Filter 'OptiScaler-Core_*.log')
     if ($coreLogs.Count -ne 1 -or $coreLogs[0].Name -ne $coreLogName) { throw "${caseName}: expected the core log $coreLogName in the results, found $(@($coreLogs | ForEach-Object { $_.Name }) -join ',')" }
     if ($coreLogs[0].Length -le 0) { throw "${caseName}: core log $coreLogName is empty" }
@@ -463,7 +464,10 @@ function Assert-AddonUpscaleEval($trace, $addon, $caseName) {
     $backendLines = @($all | Where-Object { $_ -match '\bevent=addon_upscale_backend\b' })
     $backendText = ''
     if (-not $AddonUpscaler) {
-        if ($backendLines.Count -ne 0) { throw "${caseName}: $($backendLines.Count) addon_upscale_backend line(s) although no backend was requested" }
+        # The harness asks for fsr22 (older logs, replayed, have no such line): every line must name it as the one that ran.
+        if (-not $Replay -and -not $backendLines.Count) { throw "${caseName}: no addon_upscale_backend line although the harness requests fsr22" }
+        $wrong = @($backendLines | Where-Object { $_ -notmatch ' requested=fsr22 actual=fsr22 .* result=ok$' })
+        if ($wrong.Count) { throw "${caseName}: the backend that ran is not fsr22: $($wrong[0])" }
     }
     else {
         if ($backendLines.Count -ne $features.Count + 1) { throw "${caseName}: $($backendLines.Count) addon_upscale_backend line(s) for $($features.Count) creation(s) plus the control" }

@@ -300,6 +300,24 @@ export DISPLAY=:0
 ./ngx_dlss_demo/ngx_dlss_demo -vulkan -w 1920 -h 1080
 ```
 
+## Skills, plugins and tools (change log)
+
+Every skill, plugin, hook or tool that is created or changed for this project is listed here, newest first (rule of 2026-12-23). Paths marked `<parent repository>` are in `OptiScaler-as-ReShade-Addon-32-64bits`.
+
+| Date | What | Change |
+|---|---|---|
+| 2026-12-24 | Harness V3 test modes `eval_pause` and `eval_pause_released` (demo repository: `ngx_dlss_demo/NGXWrapper.cpp`, `dx11-diagnostic-harness-V3.ps1`, `harness/Harness.Assert.Visible.ps1`; parent repository: `mutations.json` of the `stage-harness` skill) | Requested by the user. The demo presents frames for 1.5 s without evaluating DLSS, as games do while a menu is open. The add-on must log the pause and the return as `level=INFO`, leave no error in its status and show its image again. `eval_pause_released` also releases the DLSS feature meanwhile: that must not be reported as a pause. Nine mutations were added, 9 of 9 detected |
+| 2026-12-24 | Harness V3 test modes `optimal_query` and `optimal_query_other` (demo repository: `ngx_dlss_demo/NGXWrapper.cpp`, `dx11-diagnostic-harness-V3.ps1`, `harness/Harness.Assert.Visible.ps1`; parent repository: `mutations.json` of the `stage-harness` skill) | New values of `-AddonVisibleDemo`. From evaluate 200 the demo asks NGX for the optimal render size with the same parameter block it evaluates with, as Sons Of The Forest does; that call overwrites the output size in the block. They provoke bug G1 (the add-on recreated the upscaler at the render size). The demo logs what the block held before and after (`ngx_dx11_optimal_query`) and the harness requires it. Ten mutations were added, 10 of 10 detected |
+| 2026-12-24 | Harness V3 supersampled reference (demo repository: `ngx_dlss_demo/ReferenceImage.*`, `harness/Harness.Assert.Visible.ps1`) | New. `-AddonVisibleReference` renders the same frame with 64 samples per output pixel and checks that the upscaled image is closer to it than every trivial upscale; `-AddonVisibleReferenceInputs` only logs hashes of the upscaler inputs. Off by default. The older check against DLSS stays. At frame 1920 the demo camera is outside the scene (sky only), so every upscaler, DLSS included, fails there |
+| 2026-12-24 | Harness V3 detectors (demo repository: `harness/Harness.Detectors.ps1`, `harness/Harness.Assert.Visible.ps1`, `ngx_dlss_demo/DebugLayers.*`) | New. `-DebugLayers` turns on the DirectX debug layers in the demo, `-AppVerifier` runs the renamed demo copy under Application Verifier, `-DebugControl` makes a deliberate mistake to prove each detector works. More demo test modes (`-AddonVisibleDemo`) and add-on test switches (`-AddonVisibleInject`), with new events and `vis-*` mutations. Cases that evaluate FSR 2.2 now ask for it by name, because the add-on default is FSR 3.1. Closing pass run on 2026-12-24 |
+| 2026-12-23 | Windows "Graphics Tools" and Application Verifier (test PC, not in the repository) | Graphics Tools installed (`Tools.Graphics.DirectX~~~~0.0.1.0`). Application Verifier turned on only for the image name `ngx_dlss_demo_av.exe`, a renamed copy of the demo; the normal demo is not affected. Turn off: `appverif -disable * -for ngx_dlss_demo_av.exe` (administrator) |
+| 2026-12-23 | Harness V3 (`dx11-diagnostic-harness-V3.ps1`, demo repository) | Changed. New case `-AddonVisibleOnly` (the add-on image reaches the DLSS output the demo uses) with its `-AddonVisible*` switches; new `vis-*` mutations. Closing pass run on 2026-12-24 |
+| 2026-12-23 | Tool `check_map_table.py` (`<parent repository>/.claude/skills/stage-harness/scripts/`) | New. Compares the run tables of the evidence map with the run logs: `python -I -X utf8 check_map_table.py --section "E1.14b1" --date 20261223` |
+| 2026-12-23 | Tool `Test-RepoHygiene.ps1` (same folder) | Changed. The vendored ImGui 19250 headers (`<parent repository>/external/reshade_imgui_19250/`) are checked by SHA256 instead of by line endings |
+| 2026-12-23 | Skill `stage-harness` | Changed. New section "Order of a closing": review before the freeze, only affected mutations while developing, one closing pass, a cold reviewer and Windows/DirectX detectors before it, real games only at the middle and end of a stage |
+| 2026-12-23 | Plugins `superpowers` and `ralph-loop` | Turned off for every project in the user settings (`~/.claude/settings.json`), and here also in the uncommitted `.claude/settings.local.json`. They were never used here. A new project asks four short questions first and turns one on only there, if it fits |
+| Planned | Personal skill `matta-prove-it-loop` | To be created when part 1_A closes: the work, review, freeze, verify and close cycle of this project, in general form |
+
 ## HOW TO
 **0. Install the `stage-harness` Claude Code skill (after cloning)**
 

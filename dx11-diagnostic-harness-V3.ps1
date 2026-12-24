@@ -111,6 +111,33 @@ param(
     # sampled frames and runs a constant-input control. -AddonUpscaleEvalOff = negative control: that variable is left unset, so the case must FAIL.
     [switch]$AddonUpscaleEvalOnly,
     [switch]$AddonUpscaleEvalOff,
+    # E1.14e1: -AddonVisibleOnly runs one DLSS case ('visible') with the add-on in -AddonVisibleMode (OPTISCALER_ADDON_MODE).
+    # -AddonVisibleConfig = no OPTISCALER_ADDON_* mode/upscaler/eval variables: the settings go into ReShade.ini, as a user would.
+    # -AddonVisibleSeparateParams = the demo evaluates with a parameter block without creation keys. -AddonVisibleInject = add-on
+    # test modes (OPTISCALER_ADDON_TEST_INJECT): no_copy (control, must FAIL), no_creation, format_mismatch, force_reset.
+    [switch]$AddonVisibleOnly,
+    [ValidateSet('visible', 'observe', 'off')][string]$AddonVisibleMode = 'visible',
+    [switch]$AddonVisibleConfig,
+    [switch]$AddonVisibleSeparateParams,
+    # Only with -AddonVisibleConfig: OPTISCALER_ADDON_MODE set on top of the ini's Mode=<AddonVisibleMode>; the variable must win.
+    [ValidateSet('', 'visible', 'observe')][string]$AddonVisibleEnvMode = '',
+    [string]$AddonVisibleInject = '',
+    # -AddonVisibleDemo = demo test mode (OPTISCALER_DEMO_TEST_MODE); -AddonVisibleResize = the demo resizes its window at frames 120/240.
+    [ValidateSet('', 'render_vary', 'output_subrect', 'optimal_query', 'optimal_query_other', 'eval_pause', 'eval_pause_released', 'flags_change', 'second_feature', 'second_alternate', 'second_release', 'exposure_alternate', 'exposure_scale', 'exit_process', 'shutdown_thread', 'shutdown_inline', 'deferred_context', 'flags_change,exit_process')][string]$AddonVisibleDemo = '',
+    [switch]$AddonVisibleResize,
+    # -AddonVisibleQuietLog = the staged OptiScaler.ini names no LogLevel (a user's default), with -AddonVisibleConfig.
+    [switch]$AddonVisibleQuietLog,
+    # E1.14e1 step Q: -AddonVisibleReference = the demo renders a supersampled reference of the sampled frames and measures the
+    # upscaler output and the trivial upscales against it (OPTISCALER_DEMO_REFERENCE=1); controls and criterion are asserted.
+    # -AddonVisibleReferenceInputs = only the hashes of the upscaler inputs (the comparison run without the reference).
+    [switch]$AddonVisibleReference,
+    [switch]$AddonVisibleReferenceInputs,
+    # E1.14e1 detector runs, for any case. -DebugLayers = D3D11/D3D12/DXGI debug layers in the demo, messages in debug-layers.txt
+    # of the case results. -DebugControl = the demo's deliberate misuse for one detector (positive control).
+    # -AppVerifier = run a copy of the demo named ngx_dlss_demo_av.exe (Application Verifier is enabled for that name only).
+    [switch]$DebugLayers,
+    [ValidateSet('', 'd3d11', 'd3d12', 'verifier', 'amdext', 'd3d12twice')][string]$DebugControl = '',
+    [switch]$AppVerifier,
     # E1.11b: -AddonUpscaleActive is a modifier for any selector with a DLSS case (for example -ResizeDlssOnly): it sets the observer, core
     # init and upscale evaluate variables, turns the "zero events" checks of those three into positive checks of the evaluation, and follows
     # feature recreations. The contrast/DLSS discrimination rule is only applied by -AddonUpscaleEvalOnly (calibrated on that scene).
@@ -199,7 +226,9 @@ if ($AddonLifecycleOnly) { $AddonUpscaleActive = [switch]::Present }
 . (Join-Path $HarnessParts 'Harness.Assert.Common.ps1')
 . (Join-Path $HarnessParts 'Harness.Assert.Hud.ps1')
 . (Join-Path $HarnessParts 'Harness.Assert.Output.ps1')
+. (Join-Path $HarnessParts 'Harness.Assert.Visible.ps1')
 . (Join-Path $HarnessParts 'Harness.IO.ps1')
+. (Join-Path $HarnessParts 'Harness.Detectors.ps1')
 . (Join-Path $HarnessParts 'Harness.RenderDoc.ps1')
 if ($RenderDocCaptureOnly) { exit $script:RenderDocExitCode }   # E1.12: the part cannot exit the entry script itself
 $harnessExitCode = 0
@@ -226,7 +255,8 @@ try {
         try {
         . (Join-Path $HarnessParts 'Harness.Case.Env.ps1')
         try {
-        . (Join-Path $HarnessParts 'Harness.Case.Launch.ps1')
+        try { . (Join-Path $HarnessParts 'Harness.Case.Launch.ps1') }
+        finally { if ($AppVerifier -and -not $Replay -and $process) { Assert-NoVerifierStop $process $caseDirectory $case.Name $verifierStart } }
         . (Join-Path $HarnessParts 'Harness.Case.Load.ps1')
         . (Join-Path $HarnessParts 'Harness.Assert.Resize.ps1')
         . (Join-Path $HarnessParts 'Harness.Assert.Generic.ps1')
@@ -239,10 +269,12 @@ try {
         . (Join-Path $HarnessParts 'Harness.Assert.GBuffer.ps1')
         . (Join-Path $HarnessParts 'Harness.Assert.NgxHud.ps1')
         $shutdownLines = @([IO.File]::ReadLines($addonPath) | Where-Object { $_.Contains('event=logger_shutdown') })
-        if ($shutdownLines.Count -lt 1 -or @($shutdownLines | Where-Object { $_ -notmatch 'event=logger_shutdown dropped=0 file_write_failed=0 .*truncated=0' }).Count) {
+        # An abandoned bridge: no logger_shutdown (Harness.Assert.Generic.ps1 required the abandon summary with zero counters).
+        if ($abandonInjected -and $shutdownLines.Count -eq 0) { }
+        elseif ($shutdownLines.Count -lt 1 -or @($shutdownLines | Where-Object { $_ -notmatch 'event=logger_shutdown dropped=0 file_write_failed=0 .*truncated=0' }).Count) {
             throw "$($case.Name): logger_shutdown missing or not clean ($($shutdownLines.Count) lines)"
         }
-        Write-Output "LOGGER_SHUTDOWN case=$($case.Name) clean=1"
+        Write-Output "LOGGER_SHUTDOWN case=$($case.Name) clean=$(if ($shutdownLines.Count) { 1 } else { 'abandoned' })"
         Write-Output "PASS $($case.Name) pid=$($process.Id) checks=$($checks.Count) ngx=$($ngx.Count) taa=$($taa.Count)"
         }
         finally {

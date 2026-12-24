@@ -21,6 +21,8 @@ namespace temporal_diagnostics
     void log_frame_pacing(unsigned limit, int64_t intervalNs);
     void log_resize_request(unsigned step, int width, int height);
     void log_aa_fallback(const char* from, const char* to);
+    // E1.14e1 step Q: one already formatted line of ReferenceImage.cpp.
+    void log_line(const char* text);
     void log_scene_instance(const char* name, unsigned index, float x, float y, float z,
                             float sizeX, float sizeY, float sizeZ);
     void begin_frame(nvrhi::IDevice* device, uint64_t frame, const char* mode, int width, int height,
@@ -148,6 +150,8 @@ namespace temporal_diagnostics
         const void* rayTracingHitDistance = nullptr;
         const void* motionVectorsReflections = nullptr;
     };
+    // Test mode: the application asked for the optimal settings on its evaluate block; what the block holds afterwards.
+    void log_dlss_optimal_query(unsigned result, const unsigned before[3], const unsigned after[3], int qualityBefore, int qualityAfter);
     void log_dlss_eval_contract(const DlssEvalContract& contract, const donut::engine::IView* view);
     // Stage 1 (c): readback of the NGX parameter object after NGX_D3D11_EVALUATE_DLSS_EXT, MV sanity counts on the DLSS
     // motion-vector input, and the jitter step between consecutive evaluates (tracked on every evaluate, logged on sampled ones).
@@ -163,6 +167,11 @@ namespace temporal_diagnostics
     bool prepare_dlss_output_test(ID3D11DeviceContext* context, ID3D11Resource* output);
     void verify_dlss_output_test(ID3D11DeviceContext* context, ID3D11Resource* output, bool evaluationSucceeded);
     void verify_dlss_consumer(nvrhi::IDevice* device, nvrhi::ITexture* source, nvrhi::ITexture* target);
+
+    // E1.14e1, only with OPTISCALER_DEMO_OUTPUT_HASH=1. FNV-1a 64 over the raw texels on evaluates 120, 240, 480, 960 and 1920:
+    // of the DLSS output right after the evaluate (count one call per evaluate).
+    void log_dlss_output_hash(ID3D11DeviceContext* context, ID3D11Resource* output, unsigned x = 0, unsigned y = 0,
+        unsigned width = 0, unsigned height = 0); // width 0 = the whole texture
     bool begin_output_influence_test(nvrhi::IDevice* device, nvrhi::ITexture* source, nvrhi::ITexture* target);
     void restore_output_influence_source(nvrhi::IDevice* device, nvrhi::ITexture* source, nvrhi::ITexture* target);
     void finish_output_influence_test(nvrhi::IDevice* device, nvrhi::ITexture* target);

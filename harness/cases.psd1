@@ -63,6 +63,8 @@
     # E1.11a: create/release a native FSR 2.2 DX11 feature 100 times in the add-on (env OPTISCALER_ADDON_UPSCALE_CREATE=1 + core init); no evaluation; not part of the default suite.
     @{ Switch = @('AddonUpscaleCreateOnly'); Cases = @(@{ Name = 'upscale-create'; Args = '-aamode temporal'; Readback = $false }) },
     # E1.11b: evaluate the add-on's own FSR 2.2 feature with the observed resources (env OPTISCALER_ADDON_UPSCALE_EVAL=1 + core init + observer); not part of the default suite.
+    # E1.14e1: visible output of the add-on (settings, copy into the DLSS output, hashes on both sides); not part of the default suite.
+    @{ Switch = @('AddonVisibleOnly'); Cases = @(@{ Name = 'visible'; Args = '-aamode dlss -diagnostic-camera'; Readback = $false }) },
     @{ Switch = @('AddonUpscaleEvalOnly'); Cases = @(@{ Name = 'upscale-eval'; Args = '-aamode dlss -diagnostic-camera'; Readback = $false }) },
     # E1.13 (C6): the three lifecycle cases under DLSS with C1-C4 and the evaluation active (names kept so their assertions apply).
     @{ Switch = @('AddonLifecycleOnly'); Cases = @(

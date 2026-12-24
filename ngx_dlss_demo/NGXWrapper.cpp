@@ -38,9 +38,14 @@
 
 #include <NGXWrapper.h>
 #include "TemporalDiagnostics.h"
+#if USE_DX11
+#include "DebugLayers.h"
+#endif
 #include <donut/engine/View.h>
 #include <donut/core/log.h>
 #include <assert.h>
+#include <string>
+#include <thread>
 
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
@@ -62,6 +67,29 @@
 using namespace donut::math;
 using namespace donut::engine;
 using namespace donut::render;
+
+#if USE_DX11
+namespace
+{
+    // E1.14e1 test modes, one per run, off by default (OPTISCALER_DEMO_TEST_MODE). The switching ones act on evaluate 200.
+    constexpr unsigned kTestEvaluate = 200;
+    NVSDK_NGX_DLSS_Create_Params s_createParams;
+    NVSDK_NGX_Handle* s_secondFeature = nullptr;
+    unsigned s_testEvaluate = 0;
+
+    bool testMode(const wchar_t* name)
+    {
+        static const std::wstring mode = []
+        {
+            wchar_t value[64] = {};
+            const DWORD size = GetEnvironmentVariableW(L"OPTISCALER_DEMO_TEST_MODE", value, 64);
+            return size != 0 && size < 64 ? L"," + std::wstring(value) + L"," : std::wstring();
+        }();
+        // A comma separated list: two modes can be combined (exit_process after another one).
+        return mode.find(L"," + std::wstring(name) + L",") != std::wstring::npos;
+    }
+}
+#endif
 
 void NGXWrapper::InitializeNGX(nvrhi::IDevice* device, const wchar_t* rwLogsFolder)
 {
@@ -190,7 +218,9 @@ void NGXWrapper::InitializeNGX(nvrhi::IDevice* device, const wchar_t* rwLogsFold
 
     // Setup some debug filtering
 #if USE_DX11 
-    if (m_Device->getGraphicsAPI() == nvrhi::GraphicsAPI::D3D11)
+    // E1.14e1 detector runs record every message themselves: no break on error (without a debugger it ends the process) and
+    // no hidden message.
+    if (m_Device->getGraphicsAPI() == nvrhi::GraphicsAPI::D3D11 && !debug_layers::requested())
     {
         ID3D11Debug* d3dDebug = nullptr;
         const auto pD3D11Device = static_cast<ID3D11Device*>(device->getNativeObject(nvrhi::ObjectTypes::D3D11_Device));
@@ -360,6 +390,15 @@ bool NGXWrapper::InitializeDLSSFeatures(dm::int2 optimalRenderSize, dm::int2 dis
 
         temporal_diagnostics::log_dlss_create_flags(static_cast<unsigned>(DlssCreateParams.InFeatureCreateFlags),
             (DlssCreateParams.InFeatureCreateFlags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0);
+        // render_vary needs it too: this DLSS refuses a render size below half the output.
+        if (testMode(L"output_subrect") || testMode(L"render_vary"))
+        {
+            // The feature writes a region smaller than the output texture, at an offset.
+            DlssCreateParams.Feature.InTargetWidth -= 128;
+            DlssCreateParams.Feature.InTargetHeight -= 72;
+            DlssCreateParams.InEnableOutputSubrects = true;
+        }
+        s_createParams = DlssCreateParams;
         // Actually create the features
         ResultDLSS = NGX_D3D11_CREATE_DLSS_EXT(deviceContext, &m_dlssFeature, m_ngxParameters, &DlssCreateParams);
 
@@ -431,6 +470,11 @@ void NGXWrapper::ReleaseDLSSFeatures()
 #if USE_DX11
     if (m_Device->getGraphicsAPI() == nvrhi::GraphicsAPI::D3D11)
     {
+        if (s_secondFeature != nullptr)
+        {
+            NVSDK_NGX_D3D11_ReleaseFeature(s_secondFeature);
+            s_secondFeature = nullptr;
+        }
         NVSDK_NGX_Result ResultDLSS = (m_dlssFeature != nullptr) ? NVSDK_NGX_D3D11_ReleaseFeature(m_dlssFeature) : NVSDK_NGX_Result_Success;
         if (NVSDK_NGX_FAILED(ResultDLSS))
         {
@@ -686,6 +730,32 @@ void NGXWrapper::EvaluateSuperSampling(nvrhi::ICommandList* commandList,
                 ID3D11Resource* depthResource = depth->getNativeObject(nvrhi::ObjectTypes::D3D11_Resource);
                 ID3D11Resource* exposureResource = exposure->getNativeObject(nvrhi::ObjectTypes::D3D11_Resource);
 
+                const bool pauseReleased = testMode(L"eval_pause_released"); // the feature is released meanwhile: DLSS turned off
+                if ((pauseReleased || testMode(L"eval_pause")) && s_testEvaluate == kTestEvaluate)
+                {
+                    // As a game does while a menu or the inventory is open: frames are presented for 1.5 s without any evaluate.
+                    static ULONGLONG pausedAt = 0;
+                    if (pausedAt == 0)
+                    {
+                        pausedAt = GetTickCount64();
+                        if (pauseReleased)
+                            NVSDK_NGX_D3D11_ReleaseFeature(m_dlssFeature);
+                    }
+                    if (GetTickCount64() - pausedAt < 1500)
+                        continue;
+                    if (pauseReleased)
+                    {
+                        const NVSDK_NGX_Result created = NGX_D3D11_CREATE_DLSS_EXT(d3dcontext, &m_dlssFeature, m_ngxParameters, &s_createParams);
+                        log::info("DLSS feature created again after the pause, result = 0x%08x", created);
+                    }
+                }
+                ++s_testEvaluate;
+                if (testMode(L"render_vary"))
+                {
+                    // A render size that changes every frame, never above the creation size, with the viewport's aspect.
+                    renderingSize.Width -= (s_testEvaluate % 4) * 16;
+                    renderingSize.Height -= (s_testEvaluate % 4) * 9;
+                }
                 NVSDK_NGX_D3D11_DLSS_Eval_Params D3D11DlssEvalParams;
 
                 memset(&D3D11DlssEvalParams, 0, sizeof(D3D11DlssEvalParams));
@@ -750,10 +820,125 @@ void NGXWrapper::EvaluateSuperSampling(nvrhi::ICommandList* commandList,
                     temporal_diagnostics::log_dlss_eval_contract(contract, view);
                 }
                 const bool outputTest = temporal_diagnostics::prepare_dlss_output_test(d3dcontext, resolvedColorResource);
-                Result = NGX_D3D11_EVALUATE_DLSS_EXT(d3dcontext, m_dlssFeature, m_ngxParameters, &D3D11DlssEvalParams);
+                // E1.14e1 (test mode): evaluate with a block that never carried the creation parameters, as games may do.
+                static const bool separateEvalParams = []
+                {
+                    wchar_t value[8] = {};
+                    return GetEnvironmentVariableW(L"OPTISCALER_DEMO_EVAL_SEPARATE_PARAMS", value, 8) == 1 && value[0] == L'1';
+                }();
+                static NVSDK_NGX_Parameter* separateParams = nullptr;
+                if (separateEvalParams && separateParams == nullptr)
+                {
+                    const NVSDK_NGX_Result allocated = NVSDK_NGX_D3D11_AllocateParameters(&separateParams);
+                    log::info("Separate DLSS evaluate parameter block requested, result = 0x%08x", allocated);
+                }
+                NVSDK_NGX_Parameter* evalParams = separateParams != nullptr ? separateParams : m_ngxParameters;
+                const bool smallerOutput = testMode(L"output_subrect") || testMode(L"render_vary");
+                if (smallerOutput)
+                    D3D11DlssEvalParams.InOutputSubrectBase = { 32, 18 };
+                if (testMode(L"flags_change") && s_testEvaluate == kTestEvaluate)
+                {
+                    // The application's creation flags change while its handle stays.
+                    NVSDK_NGX_Parameter_SetI(evalParams, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
+                        s_createParams.InFeatureCreateFlags | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure);
+                }
+                const bool queryOther = testMode(L"optimal_query_other"); // another quality mode than the created one
+                if ((queryOther || testMode(L"optimal_query")) && s_testEvaluate == kTestEvaluate)
+                {
+                    // As a real game does: the optimal settings are asked for on the evaluate block. The answer is the RENDER size,
+                    // left in OutWidth / OutHeight, the keys that held the output size at creation.
+                    unsigned query[6] = {};
+                    float sharpness = 0.0f;
+                    unsigned before[3] = {}, after[3] = {};
+                    int qualityBefore = -1, qualityAfter = -1;
+                    const auto readBlock = [&](unsigned (&size)[3], int& mode)
+                    {
+                        NVSDK_NGX_Parameter_GetUI(evalParams, NVSDK_NGX_Parameter_Width, &size[0]);
+                        NVSDK_NGX_Parameter_GetUI(evalParams, NVSDK_NGX_Parameter_OutWidth, &size[1]);
+                        NVSDK_NGX_Parameter_GetUI(evalParams, NVSDK_NGX_Parameter_OutHeight, &size[2]);
+                        NVSDK_NGX_Parameter_GetI(evalParams, NVSDK_NGX_Parameter_PerfQualityValue, &mode);
+                    };
+                    readBlock(before, qualityBefore);
+                    const NVSDK_NGX_Result queried = NGX_DLSS_GET_OPTIMAL_SETTINGS(evalParams, s_createParams.Feature.InTargetWidth,
+                        s_createParams.Feature.InTargetHeight,
+                        queryOther ? NVSDK_NGX_PerfQuality_Value_Balanced : s_createParams.Feature.InPerfQualityValue, &query[0], &query[1], &query[2],
+                        &query[3], &query[4], &query[5], &sharpness);
+                    readBlock(after, qualityAfter);
+                    temporal_diagnostics::log_dlss_optimal_query(static_cast<unsigned>(queried), before, after, qualityBefore, qualityAfter);
+                    log::info("Optimal settings asked on the evaluate block, result = 0x%08x, size = %ux%u", queried, query[0], query[1]);
+                }
+                const bool secondKeep = testMode(L"second_feature"), secondAlternate = testMode(L"second_alternate"),
+                           secondRelease = testMode(L"second_release");
+                if ((secondKeep || secondAlternate || secondRelease) && s_testEvaluate == kTestEvaluate)
+                {
+                    // A second feature of the same size while the first one is still alive.
+                    const NVSDK_NGX_Result created = NGX_D3D11_CREATE_DLSS_EXT(d3dcontext, &s_secondFeature, m_ngxParameters, &s_createParams);
+                    log::info("Second DLSS feature requested, result = 0x%08x", created);
+                    if (secondRelease && s_secondFeature != nullptr)
+                    {
+                        // The first one is released from another thread, then the new one takes its place.
+                        std::thread([this] { NVSDK_NGX_D3D11_ReleaseFeature(m_dlssFeature); }).join();
+                        m_dlssFeature = s_secondFeature;
+                        s_secondFeature = nullptr;
+                    }
+                }
+                NVSDK_NGX_Handle* evaluated = m_dlssFeature;
+                if (s_secondFeature != nullptr && (secondKeep || (secondAlternate && (s_testEvaluate & 1) != 0)))
+                    evaluated = s_secondFeature;
+                if (testMode(L"exposure_alternate") && (s_testEvaluate & 1) != 0)
+                    D3D11DlssEvalParams.pInExposureTexture = nullptr; // an application that binds exposure only on some frames
+                if (testMode(L"exposure_scale"))
+                    D3D11DlssEvalParams.InExposureScale = contract.exposureScale = 0.5f;
+                std::thread ngxShutdown;
+                if (testMode(L"shutdown_thread") && s_testEvaluate == kTestEvaluate)
+                    ngxShutdown = std::thread([] { Sleep(50); NVSDK_NGX_D3D11_Shutdown1(nullptr); });
+                Result = NGX_D3D11_EVALUATE_DLSS_EXT(d3dcontext, evaluated, evalParams, &D3D11DlssEvalParams);
+                if (testMode(L"exit_process") && s_testEvaluate == 300)
+                {
+                    log::info("exit_process: ExitProcess with everything alive");
+                    ExitProcess(0);
+                }
+                if (testMode(L"deferred_context") && s_testEvaluate == kTestEvaluate)
+                {
+                    ID3D11Device* d3ddevice = nullptr;
+                    d3dcontext->GetDevice(&d3ddevice);
+                    ID3D11DeviceContext* deferred = nullptr;
+                    if (SUCCEEDED(d3ddevice->CreateDeferredContext(0, &deferred)))
+                    {
+                        const NVSDK_NGX_Result second = NGX_D3D11_EVALUATE_DLSS_EXT(deferred, evaluated, evalParams, &D3D11DlssEvalParams);
+                        log::info("Deferred context evaluate, result = 0x%08x", second);
+                        ID3D11CommandList* discarded = nullptr;
+                        if (SUCCEEDED(deferred->FinishCommandList(FALSE, &discarded)))
+                            discarded->Release(); // never executed
+                        deferred->Release();
+                    }
+                    d3ddevice->Release();
+                }
+                if (s_testEvaluate == kTestEvaluate && (testMode(L"shutdown_thread") || testMode(L"shutdown_inline")))
+                {
+                    // The application shuts NGX down (on a second thread, or right after its evaluate) and starts it again.
+                    if (ngxShutdown.joinable())
+                        ngxShutdown.join();
+                    else
+                        NVSDK_NGX_D3D11_Shutdown1(nullptr);
+                    m_dlssFeature = nullptr;
+                    InitializeNGX(m_Device, L".");
+                    const int flags = s_createParams.InFeatureCreateFlags;
+                    InitializeDLSSFeatures(dm::int2(s_createParams.Feature.InWidth, s_createParams.Feature.InHeight),
+                        dm::int2(s_createParams.Feature.InTargetWidth, s_createParams.Feature.InTargetHeight),
+                        (flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0, (flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0,
+                        1.0f, (flags & NVSDK_NGX_DLSS_Feature_Flags_DoSharpening) != 0,
+                        (flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0, s_createParams.Feature.InPerfQualityValue);
+                    evalParams = m_ngxParameters;
+                }
                 temporal_diagnostics::log_dlss_result(static_cast<unsigned>(Result));
-                temporal_diagnostics::log_ngx_param_readback(m_ngxParameters, contract, unresolvedColorResource, resolvedColorResource,
+                temporal_diagnostics::log_ngx_param_readback(evalParams, contract, unresolvedColorResource, resolvedColorResource,
                     depthResource, motionVectorsResource);
+                if (smallerOutput)
+                    temporal_diagnostics::log_dlss_output_hash(d3dcontext, resolvedColorResource, 32, 18,
+                        s_createParams.Feature.InTargetWidth, s_createParams.Feature.InTargetHeight);
+                else
+                    temporal_diagnostics::log_dlss_output_hash(d3dcontext, resolvedColorResource);
                 temporal_diagnostics::verify_dlss_gpu_pipeline(d3dcontext, resolvedColorResource, !NVSDK_NGX_FAILED(Result));
                 temporal_diagnostics::verify_dlss_resize_gpu(d3dcontext, resolvedColorResource, !NVSDK_NGX_FAILED(Result));
                 if (outputTest)

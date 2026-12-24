@@ -59,12 +59,17 @@
         }
         # E1.10: minimal core init. core-init requires it; every other case must show no core_init / core_shutdown event (env var unset).
         $addonCoreLines = if ($null -eq $addonOn) { @() } else { @($addonOn | Where-Object { $_ -match '\bevent=core_(init|shutdown)\b' }) }
+        # -AddonVisibleConfig with Mode=off: the settings start nothing.
+        $visibleIniOff = $case.Name -eq 'visible' -and $AddonVisibleConfig -and $AddonVisibleMode -eq 'off' -and -not $AddonVisibleEnvMode
         if ($case.Name -eq 'core-init') { Assert-AddonCoreInit $addon $caseDirectory $case.Name }
-        elseif ($case.Name -in @('upscale-create', 'upscale-eval') -or $AddonUpscaleActive) {
+        elseif ($visibleIniOff) { if ($addonCoreLines.Count -ne 0) { throw "$($case.Name): core_init with Mode=off" } }
+        elseif ($case.Name -in @('upscale-create', 'upscale-eval', 'visible') -or $AddonUpscaleActive) {
             # E1.14b: the 0x0 negative control of the create case makes NGX DLSS / DLSS-RR on D3D12 log these two error lines.
             $allowedCoreError = $null
             if ($case.Name -eq 'upscale-create' -and $AddonUpscaler -in @('dlss_12', 'dlssd_12')) { $allowedCoreError = '\[E\] (DLSSD?FeatureDx12::\S+ _CreateFeature result: BAD00002|NVSDK_NGX_D3D11_CreateFeature CreateFeature failed)' }
-            Assert-AddonCoreInit $addonOn $caseDirectory $case.Name $allowedCoreError
+            # An injected stale NGX / creation failure makes the core log error lines of its own.
+            if ($case.Name -eq 'visible' -and $AddonVisibleInject -match 'ngx_reload') { $allowedCoreError = '\[E\] ' }
+            Assert-AddonCoreInit $addonOn $caseDirectory $case.Name $allowedCoreError -NoShutdown:($case.Name -eq 'visible' -and $abandonInjected)
         }
         elseif ($addonCoreLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonCoreLines.Count) core_init/core_shutdown events with OPTISCALER_ADDON_CORE_INIT unset" }
         # E1.11a: native FSR 2.2 DX11 create/release in the add-on. upscale-create requires it; every other case must show no addon_upscale_* event.
@@ -79,7 +84,7 @@
             if ($dlssCase) { Assert-AddonUpscaleEval $trace $addon $case.Name }
             else { Assert-AddonUpscaleIdle $addonOn $case.Name }
         }
-        elseif ($case.Name -ne 'upscale-eval' -and $addonEvalLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonEvalLines.Count) addon_upscale evaluation events with OPTISCALER_ADDON_UPSCALE_EVAL unset" }
+        elseif ($case.Name -notin @('upscale-eval', 'visible') -and $addonEvalLines.Count -ne 0) { throw "$($case.Name): add-on logged $($addonEvalLines.Count) addon_upscale evaluation events with OPTISCALER_ADDON_UPSCALE_EVAL unset" }
         if ($AddonLifecycleOnly) { Assert-AddonLifecycle $trace $addon $lateDirectory $case.Name }
         # V2 (Stage 1 c, GITC-inspired): NGX parameter readback, MV sanity and jitter-delta tracking, all on the sampled frames
         # that carry an eval contract. Negative controls live in the trace: missing_key_control must be not_found and the
@@ -144,11 +149,13 @@
                 if ($paired -ne $contracts.Count) { throw "$($case.Name): paired $paired addon evaluates for $($contracts.Count) demo eval contracts" }
                 Write-Output "ADDON_NGX_OBSERVE case=$($case.Name) demo_sampled=$($contracts.Count) addon_total=$($observeLines.Count) paired=$paired pointers_equal=4/4 hook=$($hookLines[0] -replace '^.*module=(\S+) symbol=(\S+) .*$','$1!$2')"
             }
-            elseif (-not $AddonUpscaleActive -and $observeLines.Count -ne 0) { throw "$($case.Name): add-on logged $($observeLines.Count) addon_ngx_evaluate events with OPTISCALER_ADDON_NGX_OBSERVE unset" }
+            elseif (-not $AddonUpscaleActive -and $case.Name -ne 'visible' -and $observeLines.Count -ne 0) { throw "$($case.Name): add-on logged $($observeLines.Count) addon_ngx_evaluate events with OPTISCALER_ADDON_NGX_OBSERVE unset" }
             $addonE18b = if ($null -eq $addon) { @() } else { @($addon | Where-Object { $_ -match '\bevent=(addon_ngx_params|addon_mv_sanity|addon_depth_sanity|addon_readback_mode|addon_ngx_readback|addon_ngx_readback_summary)\b' }) }
-            if ($case.Name -notin @('ngx-observe', 'upscale-eval') -and -not $AddonUpscaleActive -and $addonE18b.Count -ne 0) { throw "$($case.Name): add-on logged $($addonE18b.Count) E1.8b events (addon_ngx_params / *_sanity / readback) with the observer env vars unset" }
+            if ($case.Name -notin @('ngx-observe', 'upscale-eval', 'visible') -and -not $AddonUpscaleActive -and $addonE18b.Count -ne 0) { throw "$($case.Name): add-on logged $($addonE18b.Count) E1.8b events (addon_ngx_params / *_sanity / readback) with the observer env vars unset" }
 
             if ($case.Name -eq 'upscale-eval') { Assert-AddonUpscaleEval $trace $addon $case.Name }
+            if ($case.Name -eq 'visible') { Assert-AddonVisible $trace $addon $case.Name }
+            if ($case.Name -eq 'visible' -and ($AddonVisibleReference -or $AddonVisibleReferenceInputs)) { Assert-AddonReference $trace $case.Name }
 
             $mvLines = @($trace | Where-Object { $_ -match '\bevent=mv_sanity (?!stage=)' })   # E1.3: stage=pre_clear/post_render_mv lines are checked by Assert-Frame1Mv
             $mvFrames = @{}; $mvMax = 0.0
