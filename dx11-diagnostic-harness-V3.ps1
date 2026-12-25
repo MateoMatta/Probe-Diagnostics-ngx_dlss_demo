@@ -217,7 +217,12 @@ param(
     [switch]$AddonFrameGenOnly,
     [string]$AddonFrameGenPresentMon = '',
     # The cases to run or replay (comma separated; default all). The others are reported as not selected in the summary.
-    [string]$AddonFrameGenCase = ''
+    [string]$AddonFrameGenCase = '',
+
+    # E1.14e1b: opt-in cases of OptiScaler's own menu in the add-on (Harness.Menu.ps1, runs and exits). Needs the window on
+    # screen; posts keys to it, types nothing into the user's session.
+    [switch]$AddonMenuOnly,
+    [string]$AddonMenuCase = ''
 )
 
 # E1.12: mechanical extraction. The body of V2 now lives in dot-sourced parts under .\harness\ (run in THIS script scope, so
@@ -239,6 +244,10 @@ if ($AddonLifecycleOnly) { $AddonUpscaleActive = [switch]::Present }
 if ($AddonFrameGenOnly) {   # E1.14b2: self-contained cases; nothing below applies to them
     . (Join-Path $HarnessParts 'Harness.FrameGen.ps1')
     exit $script:FrameGenExitCode
+}
+if ($AddonMenuOnly) {   # E1.14e1b: self-contained cases; nothing below applies to them
+    . (Join-Path $HarnessParts 'Harness.Menu.ps1')
+    exit $script:MenuExitCode
 }
 if ($RenderDocCaptureOnly) { exit $script:RenderDocExitCode }   # E1.12: the part cannot exit the entry script itself
 $harnessExitCode = 0

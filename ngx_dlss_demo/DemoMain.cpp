@@ -32,6 +32,7 @@
 //
 //----------------------------------------------------------------------------------
 
+#include <fstream>
 #include <string>
 #include <vector>
 #include <memory>
@@ -813,8 +814,34 @@ public:
         return *m_MediaFolder;
     }
 
+    // E1.14e1b, OPTISCALER_DEMO_MENU_TEST: input=<file> records every key and mouse event the game receives (the evidence
+    // that an add-on menu keeps them from the game), cursor=hidden|disabled is a game that hides or captures the mouse.
+    static std::wstring MenuTestValue(const wchar_t* key)
+    {
+        wchar_t value[512] = {};
+        const DWORD size = GetEnvironmentVariableW(L"OPTISCALER_DEMO_MENU_TEST", value, 512);
+        if (size == 0 || size >= 512)
+            return std::wstring();
+        const std::wstring text(value);
+        const size_t at = text.find(key);
+        if (at == std::wstring::npos)
+            return std::wstring();
+        const size_t from = at + wcslen(key);
+        return text.substr(from, text.find(L';', from) == std::wstring::npos ? std::wstring::npos : text.find(L';', from) - from);
+    }
+
+    void LogGameInput(const char* kind, int a, int b)
+    {
+        static const std::wstring path = MenuTestValue(L"input=");
+        if (path.empty())
+            return;
+        std::ofstream file(path, std::ios::app);
+        file << kind << ' ' << a << ' ' << b << '\n';
+    }
+
     virtual bool KeyboardUpdate(int key, int scancode, int action, int mods) override
     {
+        LogGameInput("key", key, action);
         if (key == GLFW_KEY_ENTER && action == GLFW_PRESS && (mods & GLFW_MOD_ALT))
         {
             DeviceManager* deviceManager = GetDeviceManager();
@@ -838,12 +865,26 @@ public:
 
     virtual bool MousePosUpdate(double xpos, double ypos) override
     {
+        LogGameInput("move", static_cast<int>(xpos), static_cast<int>(ypos));
         m_Camera.MousePosUpdate(xpos, ypos);
         return true;
     }
 
+    virtual bool MouseScrollUpdate(double xoffset, double yoffset) override
+    {
+        LogGameInput("wheel", static_cast<int>(xoffset), static_cast<int>(yoffset));
+        return false;
+    }
+
+    virtual bool KeyboardCharInput(unsigned int unicode, int mods) override
+    {
+        LogGameInput("char", static_cast<int>(unicode), mods);
+        return false;
+    }
+
     virtual bool MouseButtonUpdate(int button, int action, int mods) override
     {
+        LogGameInput("button", button, action);
         m_Camera.MouseButtonUpdate(button, action, mods);
         return true;
     }
@@ -886,6 +927,14 @@ public:
         m_Camera.Animate(fElapsedTimeSeconds);
         static unsigned fgFrame = 0;
         ++fgFrame;
+        static const std::wstring menuCursor = MenuTestValue(L"cursor=");
+        if (fgFrame == 2 && !menuCursor.empty())
+            glfwSetInputMode(GetDeviceManager()->GetWindow(), GLFW_CURSOR,
+                             menuCursor == L"disabled" ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_HIDDEN);
+        // dlss=N: DLSS is switched on at frame N (an add-on menu already open when the first DLSS call arrives).
+        static const int menuDlssAt = _wtoi(MenuTestValue(L"dlss=").c_str());
+        if (menuDlssAt > 0 && static_cast<int>(fgFrame) == menuDlssAt)
+            m_ui.AntiAliasingMode = UIData::AntiAliasingMode::DLSS;
         if (m_ui.DiagnosticCameraMotion && (fgHold < 2.f || fgFrame % static_cast<unsigned>(fgHold) == 0))
         {
             const float3 direction = m_Camera.GetDir();
@@ -2779,6 +2828,18 @@ int main(int argc, char *argv[])
     deviceParams.enableNvrhiValidationLayer = true;
 #endif
     deviceParams.vsyncEnabled = true;
+    // E1.14e1b: back buffer formats the add-on menu has to draw on (the default is 8 bit).
+    {
+        wchar_t value[512] = {};
+        const DWORD size = GetEnvironmentVariableW(L"OPTISCALER_DEMO_MENU_TEST", value, 512);
+        const std::wstring text = size != 0 && size < 512 ? std::wstring(value) : std::wstring();
+        if (text.find(L"format=rgb10") != std::wstring::npos)
+            deviceParams.swapChainFormat = nvrhi::Format::R10G10B10A2_UNORM;
+        else if (text.find(L"format=rgba16f") != std::wstring::npos)
+            deviceParams.swapChainFormat = nvrhi::Format::RGBA16_FLOAT;
+        else if (text.find(L"format=bgra8") != std::wstring::npos)
+            deviceParams.swapChainFormat = nvrhi::Format::BGRA8_UNORM;
+    }
 
     bool useNgxSdkExtApi = false;
 #ifdef _WIN32
