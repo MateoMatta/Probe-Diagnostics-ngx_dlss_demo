@@ -211,7 +211,13 @@ param(
     # E1.2 negative control: the demo is started with OPTISCALER_DEMO_HIDE_DLSS=1 (DLSS treated as unavailable); every
     # -aamode dlss case is then EXPECTED to FAIL (aa_fallback / minimum NGX evaluations).
     [switch]$DiagnosticHideDlss,
-    [string]$ShaderPath = ''
+    [string]$ShaderPath = '',
+    # E1.14b2: opt-in frame generation cases of the add-on (Harness.FrameGen.ps1, runs and exits). -AddonFrameGenPresentMon =
+    # PresentMon executable (asks for elevation) for the count that does not come from the add-on's log.
+    [switch]$AddonFrameGenOnly,
+    [string]$AddonFrameGenPresentMon = '',
+    # The cases to run or replay (comma separated; default all). The others are reported as not selected in the summary.
+    [string]$AddonFrameGenCase = ''
 )
 
 # E1.12: mechanical extraction. The body of V2 now lives in dot-sourced parts under .\harness\ (run in THIS script scope, so
@@ -230,6 +236,10 @@ if ($AddonLifecycleOnly) { $AddonUpscaleActive = [switch]::Present }
 . (Join-Path $HarnessParts 'Harness.IO.ps1')
 . (Join-Path $HarnessParts 'Harness.Detectors.ps1')
 . (Join-Path $HarnessParts 'Harness.RenderDoc.ps1')
+if ($AddonFrameGenOnly) {   # E1.14b2: self-contained cases; nothing below applies to them
+    . (Join-Path $HarnessParts 'Harness.FrameGen.ps1')
+    exit $script:FrameGenExitCode
+}
 if ($RenderDocCaptureOnly) { exit $script:RenderDocExitCode }   # E1.12: the part cannot exit the entry script itself
 $harnessExitCode = 0
 try {

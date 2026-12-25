@@ -850,7 +850,14 @@ public:
 
     virtual void Animate(float fElapsedTimeSeconds) override
     {
-        const auto frameIntervalNs = m_FramePacer.wait(m_ui.FrameLimit);
+        // E1.14b2, OPTISCALER_DEMO_FG_TEST: fps=N caps the base rate, hold=N moves the camera only every Nth frame (repeated
+        // images, the control of the distinct-frame meter), strafe=X moves it X units per frame sideways.
+        static const auto fgTest = [] { wchar_t value[256] = {}; const DWORD size = GetEnvironmentVariableW(
+            L"OPTISCALER_DEMO_FG_TEST", value, 256); return size != 0 && size < 256 ? std::wstring(value) : std::wstring(); }();
+        static const auto fgValue = [](const std::wstring& text, const wchar_t* key)
+        { const size_t at = text.find(key); return at == std::wstring::npos ? 0.f : float(_wtof(text.c_str() + at + wcslen(key))); };
+        static const float fgFps = fgValue(fgTest, L"fps="), fgHold = fgValue(fgTest, L"hold="), fgStrafe = fgValue(fgTest, L"strafe=");
+        const auto frameIntervalNs = m_FramePacer.wait(fgFps >= 1.f ? static_cast<unsigned>(fgFps) : m_ui.FrameLimit);
 #if USE_DX11
         m_DiagnosticFrameIntervalNs = frameIntervalNs;
         m_DiagnosticAnimationDeltaSeconds = fElapsedTimeSeconds;
@@ -877,11 +884,14 @@ public:
         }
 #endif
         m_Camera.Animate(fElapsedTimeSeconds);
-        if (m_ui.DiagnosticCameraMotion)
+        static unsigned fgFrame = 0;
+        ++fgFrame;
+        if (m_ui.DiagnosticCameraMotion && (fgHold < 2.f || fgFrame % static_cast<unsigned>(fgHold) == 0))
         {
-            const float3 position = m_Camera.GetPosition() + float3(0.01f, 0.f, 0.f);
             const float3 direction = m_Camera.GetDir();
             const float3 up = m_Camera.GetUp();
+            const float3 position = m_Camera.GetPosition() +
+                (fgStrafe != 0.f ? normalize(cross(direction, up)) * fgStrafe : float3(0.01f, 0.f, 0.f));
             m_Camera.LookAt(position, position + direction, up);
         }
         if(m_ToneMappingPass)

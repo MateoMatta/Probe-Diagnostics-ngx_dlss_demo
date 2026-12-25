@@ -749,6 +749,30 @@ void NGXWrapper::EvaluateSuperSampling(nvrhi::ICommandList* commandList,
                         log::info("DLSS feature created again after the pause, result = 0x%08x", created);
                     }
                 }
+                if (testMode(L"shutdown_present") && s_testEvaluate == kTestEvaluate)
+                {
+                    // A loading screen: frames are presented without any evaluate while another thread shuts NGX down,
+                    // which is then started again (the application changed its settings).
+                    static ULONGLONG shutdownAt = 0;
+                    static std::thread shutdown;
+                    if (shutdownAt == 0)
+                    {
+                        shutdownAt = GetTickCount64();
+                        shutdown = std::thread([] { Sleep(300); NVSDK_NGX_D3D11_Shutdown1(nullptr); log::info("shutdown_present: NGX shut down"); });
+                    }
+                    if (GetTickCount64() - shutdownAt < 4000)
+                        continue;
+                    shutdown.join();
+                    m_dlssFeature = nullptr;
+                    InitializeNGX(m_Device, L".");
+                    const int again = s_createParams.InFeatureCreateFlags;
+                    InitializeDLSSFeatures(dm::int2(s_createParams.Feature.InWidth, s_createParams.Feature.InHeight),
+                        dm::int2(s_createParams.Feature.InTargetWidth, s_createParams.Feature.InTargetHeight),
+                        (again & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0, (again & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0,
+                        1.0f, (again & NVSDK_NGX_DLSS_Feature_Flags_DoSharpening) != 0,
+                        (again & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0, s_createParams.Feature.InPerfQualityValue);
+                    log::info("shutdown_present: NGX started again");
+                }
                 ++s_testEvaluate;
                 if (testMode(L"render_vary"))
                 {

@@ -13,6 +13,7 @@
 #include <map>
 #include <string>
 #include <tuple>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -75,6 +76,23 @@ namespace
         }
     }
 
+    // Who called: module and offset of each frame. The message is raised on the thread of the offending call.
+    void stack()
+    {
+        void* frames[62] = {};
+        const USHORT count = CaptureStackBackTrace(0, 62, frames, nullptr);
+        for (USHORT i = 0; i < count; ++i)
+        {
+            HMODULE module = nullptr;
+            wchar_t path[MAX_PATH] = L"?";
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   static_cast<const wchar_t*>(frames[i]), &module))
+                GetModuleFileNameW(module, path, MAX_PATH);
+            std::fprintf(s_file, "stack %u %ls+0x%llX\n", i, path,
+                         static_cast<unsigned long long>(static_cast<char*>(frames[i]) - reinterpret_cast<char*>(module)));
+        }
+    }
+
     void record(const char* text)
     {
         std::string api;
@@ -103,7 +121,11 @@ namespace
             {
                 const unsigned long long count = ++s_counts[{ api, severity, id }];
                 if (count == 1)
+                {
                     std::fprintf(s_file, "message api=%s severity=%s id=%d text=%s\n", api.c_str(), severity.c_str(), id, line.c_str());
+                    if (api == "D3D12" && severity == "ERROR")
+                        stack();
+                }
                 // Occurrences 1, 100 and 101: the first frames and the steady state (a pipeline alternates its history textures).
                 if (api == "D3D11" && id == 361 && (count == 1 || count == 100 || count == 101))
                     dump_compute_bindings();
@@ -144,6 +166,17 @@ namespace
         ReleaseSRWLockExclusive(&s_lock);
     }
 
+    void note_frame(const char* what, unsigned index, const wchar_t* module, unsigned long long offset)
+    {
+        AcquireSRWLockExclusive(&s_lock);
+        if (s_file != nullptr)
+        {
+            std::fprintf(s_file, "watch_%s %u %ls+0x%llX\n", what, index, module, offset);
+            std::fflush(s_file);
+        }
+        ReleaseSRWLockExclusive(&s_lock);
+    }
+
     ComPtr<ID3D12Device> d3d12_device()
     {
         ComPtr<ID3D12Device> device;
@@ -151,6 +184,180 @@ namespace
         if (create != nullptr && s_adapter != nullptr)
             create(s_adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
         return device;
+    }
+
+    // Control "d3d12watch" (E1.14b2): which call submits a command list whose allocator was reset after the recording, and who
+    // reset it. The vtables of the layer's own objects are patched, so every user of the process's D3D12 device is seen.
+    namespace watch
+    {
+        SRWLOCK lock = SRWLOCK_INIT;
+        std::map<void*, std::vector<void*>> resetStacks;   // allocator -> who reset it last
+        std::map<void*, unsigned long long> resets;        // allocator -> number of resets
+        std::map<void*, std::pair<void*, unsigned long long>> recorded; // list -> allocator, its reset count at the recording
+        unsigned reports = 0;
+        // A fence of our own per queue, signalled after each submission: an allocator reset before it is reached is in flight.
+        std::map<ID3D12CommandQueue*, std::pair<ComPtr<ID3D12Fence>, UINT64>> fences;
+        std::map<void*, std::pair<ID3D12Fence*, UINT64>> submitted; // allocator -> its last submission
+        unsigned inflight = 0;
+        unsigned long long executed = 0, unknown = 0; // lists submitted, and those never seen being recorded
+
+        using AllocatorReset = HRESULT(STDMETHODCALLTYPE*)(ID3D12CommandAllocator*);
+        using ListReset = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
+        using CreateList = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*,
+                                                       ID3D12PipelineState*, REFIID, void**);
+        using Execute = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+        AllocatorReset allocatorReset;
+        ListReset listReset;
+        CreateList createList;
+        Execute execute;
+
+        std::vector<void*> here()
+        {
+            std::vector<void*> frames(40);
+            frames.resize(CaptureStackBackTrace(1, 40, frames.data(), nullptr));
+            return frames;
+        }
+
+        void print(const char* what, const std::vector<void*>& frames)
+        {
+            for (size_t i = 0; i < frames.size(); ++i)
+            {
+                HMODULE module = nullptr;
+                wchar_t path[MAX_PATH] = L"?";
+                if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       static_cast<const wchar_t*>(frames[i]), &module))
+                    GetModuleFileNameW(module, path, MAX_PATH);
+                const wchar_t* name = wcsrchr(path, L'\\');
+                note_frame(what, static_cast<unsigned>(i), name ? name + 1 : path,
+                           static_cast<unsigned long long>(static_cast<char*>(frames[i]) - reinterpret_cast<char*>(module)));
+            }
+        }
+
+        void record(void* list, void* allocator)
+        {
+            AcquireSRWLockExclusive(&lock);
+            recorded[list] = { allocator, resets[allocator] };
+            ReleaseSRWLockExclusive(&lock);
+        }
+
+        HRESULT STDMETHODCALLTYPE onAllocatorReset(ID3D12CommandAllocator* self)
+        {
+            const auto frames = here();
+            AcquireSRWLockExclusive(&lock);
+            ++resets[self];
+            const auto use = submitted.find(self);
+            const bool early = use != submitted.end() && use->second.first->GetCompletedValue() < use->second.second && inflight < 3;
+            if (early)
+                ++inflight;
+            resetStacks[self] = frames;
+            ReleaseSRWLockExclusive(&lock);
+            if (early)
+                print("inflight_reset", frames);
+            return allocatorReset(self);
+        }
+
+        HRESULT STDMETHODCALLTYPE onListReset(ID3D12GraphicsCommandList* self, ID3D12CommandAllocator* allocator, ID3D12PipelineState* state)
+        {
+            record(self, allocator);
+            return listReset(self, allocator, state);
+        }
+
+        HRESULT STDMETHODCALLTYPE onCreateList(ID3D12Device* self, UINT node, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* allocator,
+                                               ID3D12PipelineState* state, REFIID riid, void** out)
+        {
+            const HRESULT result = createList(self, node, type, allocator, state, riid, out);
+            if (SUCCEEDED(result) && out != nullptr && *out != nullptr)
+                record(*out, allocator);
+            return result;
+        }
+
+        void STDMETHODCALLTYPE onExecute(ID3D12CommandQueue* self, UINT count, ID3D12CommandList* const* lists)
+        {
+            for (UINT i = 0; i < count; ++i)
+            {
+                AcquireSRWLockExclusive(&lock);
+                const auto found = recorded.find(lists[i]);
+                ++executed;
+                if (found == recorded.end() && ++unknown <= 3)
+                {
+                    ReleaseSRWLockExclusive(&lock);
+                    print("unknown_list", here());
+                    AcquireSRWLockExclusive(&lock);
+                }
+                const bool stale = found != recorded.end() && resets[found->second.first] != found->second.second && reports < 3;
+                std::vector<void*> reset;
+                if (stale)
+                {
+                    ++reports;
+                    reset = resetStacks[found->second.first];
+                }
+                ReleaseSRWLockExclusive(&lock);
+                if (stale)
+                {
+                    print("execute", here());
+                    print("reset", reset);
+                }
+            }
+            execute(self, count, lists);
+            AcquireSRWLockExclusive(&lock);
+            auto& own = fences[self];
+            if (own.first == nullptr)
+            {
+                ComPtr<ID3D12Device> device;
+                if (SUCCEEDED(self->GetDevice(IID_PPV_ARGS(&device))))
+                    device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&own.first));
+            }
+            if (own.first != nullptr && SUCCEEDED(self->Signal(own.first.Get(), ++own.second)))
+                for (UINT i = 0; i < count; ++i)
+                    if (const auto found = recorded.find(lists[i]); found != recorded.end())
+                        submitted[found->second.first] = { own.first.Get(), own.second };
+            ReleaseSRWLockExclusive(&lock);
+            if (executed % 200 < count)
+            {
+                char line[96];
+                std::snprintf(line, sizeof(line), "watch_count executed=%llu unknown=%llu stale=%u", executed, unknown, reports);
+                note(line);
+            }
+        }
+
+        template <typename F> bool patch(void* object, size_t slot, F replacement, F& original)
+        {
+            void** entry = &(*static_cast<void***>(object))[slot];
+            DWORD protection = 0;
+            if (!VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &protection))
+                return false;
+            original = reinterpret_cast<F>(*entry);
+            *entry = reinterpret_cast<void*>(replacement);
+            VirtualProtect(entry, sizeof(void*), protection, &protection);
+            return true;
+        }
+
+        void install()
+        {
+            static ComPtr<ID3D12Device> device = d3d12_device();
+            // ReShade hands out proxies: its IID_UnwrappedObject gives the object that every user ends in.
+            const GUID unwrapped = { 0x7f2c9a11, 0x3b4e, 0x4d6a, { 0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42 } };
+            if (ID3D12Device* native = nullptr; device != nullptr && SUCCEEDED(device->QueryInterface(unwrapped, reinterpret_cast<void**>(&native))))
+            {
+                device.Attach(native);
+                note("control d3d12watch=native_device");
+            }
+            ComPtr<ID3D12CommandAllocator> allocator;
+            ComPtr<ID3D12GraphicsCommandList> list;
+            ComPtr<ID3D12CommandQueue> queue;
+            const D3D12_COMMAND_QUEUE_DESC desc = {};
+            bool ok = device != nullptr &&
+                SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) &&
+                SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) &&
+                SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)));
+            if (ok)
+            {
+                list->Close();
+                ok = patch(allocator.Get(), 8, &onAllocatorReset, allocatorReset) && patch(list.Get(), 10, &onListReset, listReset) &&
+                     patch(device.Get(), 12, &onCreateList, createList) && patch(queue.Get(), 10, &onExecute, execute);
+            }
+            note(ok ? "control d3d12watch=installed" : "control d3d12watch=failed");
+        }
     }
 }
 
@@ -236,6 +443,16 @@ namespace debug_layers
             note("control d3d12twice=first_created");
             const ComPtr<ID3D12Device> second = d3d12_device();
             note(first != nullptr && second != nullptr ? "control d3d12twice=second_created" : "control d3d12twice=no_device");
+        }
+        else if (control == L"d3d12watch")
+        {
+            static bool installed = false; // run_control is called again later
+            if (!installed)
+            {
+                installed = true;
+                keep_adapter(device);
+                watch::install();
+            }
         }
         else if (control == L"amdext")
         {

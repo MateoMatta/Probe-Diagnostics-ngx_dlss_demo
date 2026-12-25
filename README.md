@@ -270,7 +270,7 @@ Modifiers: `-AddonUpscaleCreateControl` (with `-AddonUpscaleCreateOnly`) runs th
 `-AddonUpscaleStateSentinel` binds sentinel state, `-AddonUpscaleStateNoRestore` skips the isolation (together they must FAIL) and
 `-AddonUpscaleInjectFailure fail|throw` breaks one evaluation (must FAIL).
 
-Planned, not run yet: E1.14 (all upscaler and frame-generation variants) and E1.15 (x64 bridges per game API; also uses `-dx12` and
+Frame generation: `-AddonFrameGenOnly` (E1.14b2, closed 2026-12-25; see the change log). Planned, not run yet: the rest of E1.14 (Vulkan bridge, hot switching, frame generation in the panel) and E1.15 (x64 bridges per game API; also uses `-dx12` and
 `-vk`). See `ARCHITECTURE_PLAN.md` in the parent repository.
 
 ## Linux Support
@@ -306,6 +306,10 @@ Every skill, plugin, hook or tool that is created or changed for this project is
 
 | Date | What | Change |
 |---|---|---|
+| 2026-12-24 | Harness V3 selector `-AddonFrameGenOnly` (demo repository: `harness/Harness.FrameGen.ps1`, `dx11-diagnostic-harness-V3.ps1`; `harness/Harness.Cases.ps1`; parent repository, `stage-harness` skill: 26 `fg-*` entries in `mutations.json`, event `addon_fg` in `events-schema.json` and `known-events.txt`, usage in `SKILL.md`) | New (E1.14b2). Five cases: no frame generation, FSR, XeSS and DLSS frame generation, and a declared failure. `-AddonFrameGenPresentMon <exe>` counts the presented frames from outside the add-on; without it the verdict is `PASS_LOG_ONLY`, not `PASS`. `-AddonFrameGenCase` picks cases. DLSS frame generation needs the Streamline files (`-StageOverlay` of `unified-dx11-harness.ps1`) and the window in front. It fails if a generated frame is missing or the debug-layer file is missing or unfinished |
+| 2026-12-24 | Work tools outside the repositories (`..\E1.14b2-notes`: `run.ps1`, `go.sh`, `build.sh`, `pm.py`, `tl.py`, `capture.py`, `between.py`, `focus.py`, `altenter.py`, `avexport.ps1`, `close\*.sh`) | New (E1.14b2). One demo run per folder, PresentMon summaries, screen captures and Application Verifier exports. Not needed to build or use the project |
+| 2026-12-24 | Demo test actions `OPTISCALER_DEMO_FG_TEST` and mode `shutdown_present`, debug-layer control `d3d12watch` (demo repository: `donut/src/app/dx11/DeviceManager_DX11.cpp`, `ngx_dlss_demo/DemoMain.cpp`, `NGXWrapper.cpp`, `DebugLayers.cpp`) | New (E1.14b2), off by default. They provoke resizes, minimising, fullscreen, several devices, windows and swapchains, another hook over ours, and NGX being shut down and started again while frames are generated. `d3d12watch` tells who resets a command allocator still in use |
+| 2026-12-24 | Add-on test entry `OPTISCALER_ADDON_FG=fsrfg\|xefg\|dlssg` and `fg_*` tokens of `OPTISCALER_ADDON_TEST_INJECT` (parent repository: `OptiScaler/AddonFrameGen.*`) | New (E1.14b2), off by default. Turns on DX12 frame generation in a DX11 program until the panel offers it (E1.14e2); the tokens make one step of its creation fail |
 | 2026-12-24 | Personal skill `matta-prove-it-loop` (`~/.claude/skills/matta-prove-it-loop/SKILL.md`, user folder, not in the repository) | New, approved by the user. The build, review, freeze, verify and close cycle of this project in general form, for any project. The user's general `CLAUDE.md` recommends it by default |
 | 2026-12-24 | Skill `stage-harness` | Changed. `/code-review ultra` is no longer a closing step (user decision: the diff exceeded its size limit and the project's own tests are trusted) |
 | 2026-12-24 | ReShade 6.8.0 with a fix of our own (parent repository: `app-archive/Opcion B - correccion Reshade/`, with the modified files, patch, instructions and `compilar.ps1`) | New, requested by the user. Unofficial build: it unregisters a D3D12 descriptor heap before deleting its proxy, so ReShade no longer reads freed memory. The demo on the test PC runs with it. To be replaced by official ReShade 6.9.1 or later in part 1_C (`STAGE1_PLAN_1C-RESHADE_6.9.1.md`) |
@@ -340,13 +344,13 @@ Each Stage uses one branch with the **same name in both repositories** (app and 
 #General location from Optiscaler as ReShade Addon to access NGX DLSS Demo folder
 ```bash
 cd external/Probe-Diagnostics-ngx_dlss_demo
-git checkout 1_Add-on_nativo_x64
+git checkout 1B_Add-on_x64_DX9-DX12_Vulkan
 git add .
 git commit -m "Description_for_changes_in_the_demo"
-git push origin 1_Add-on_nativo_x64
+git push origin 1B_Add-on_x64_DX9-DX12_Vulkan
 ```
 
 #Particular location from Optiscaler as ReShade Addon to access NGX DLSS Demo folder
 ```bash
-cd C:\Users\USER\Documents\Optiscaler_as_ReShade_Addon\OptiScaler-as-ReShade-Addon-32-64bits\external\Probe-Diagnostics-ngx_dlss_demo; git checkout 1_Add-on_nativo_x64; git add .; git commit -m "Description_for_changes_in_the_demo"; git push origin 1_Add-on_nativo_x64
+cd C:\Users\USER\Documents\Optiscaler_as_ReShade_Addon\OptiScaler-as-ReShade-Addon-32-64bits\external\Probe-Diagnostics-ngx_dlss_demo; git checkout 1B_Add-on_x64_DX9-DX12_Vulkan; git add .; git commit -m "Description_for_changes_in_the_demo"; git push origin 1B_Add-on_x64_DX9-DX12_Vulkan
 ```
