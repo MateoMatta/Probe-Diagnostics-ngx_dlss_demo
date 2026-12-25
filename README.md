@@ -306,6 +306,8 @@ Every skill, plugin, hook or tool that is created or changed for this project is
 
 | Date | What | Change |
 |---|---|---|
+| 2026-12-24 | Personal skill `matta-prove-it-loop` (`~/.claude/skills/matta-prove-it-loop/SKILL.md`, user folder, not in the repository) | New, approved by the user. The build, review, freeze, verify and close cycle of this project in general form, for any project. The user's general `CLAUDE.md` recommends it by default |
+| 2026-12-24 | Skill `stage-harness` | Changed. `/code-review ultra` is no longer a closing step (user decision: the diff exceeded its size limit and the project's own tests are trusted) |
 | 2026-12-24 | ReShade 6.8.0 with a fix of our own (parent repository: `app-archive/Opcion B - correccion Reshade/`, with the modified files, patch, instructions and `compilar.ps1`) | New, requested by the user. Unofficial build: it unregisters a D3D12 descriptor heap before deleting its proxy, so ReShade no longer reads freed memory. The demo on the test PC runs with it. To be replaced by official ReShade 6.9.1 or later in part 1_C (`STAGE1_PLAN_1C-RESHADE_6.9.1.md`) |
 | 2026-12-24 | Harness V3 test modes `eval_pause` and `eval_pause_released` (demo repository: `ngx_dlss_demo/NGXWrapper.cpp`, `dx11-diagnostic-harness-V3.ps1`, `harness/Harness.Assert.Visible.ps1`; parent repository: `mutations.json` of the `stage-harness` skill) | Requested by the user. The demo presents frames for 1.5 s without evaluating DLSS, as games do while a menu is open. The add-on must log the pause and the return as `level=INFO`, leave no error in its status and show its image again. `eval_pause_released` also releases the DLSS feature meanwhile: that must not be reported as a pause. Nine mutations were added, 9 of 9 detected |
 | 2026-12-24 | Harness V3 test modes `optimal_query` and `optimal_query_other` (demo repository: `ngx_dlss_demo/NGXWrapper.cpp`, `dx11-diagnostic-harness-V3.ps1`, `harness/Harness.Assert.Visible.ps1`; parent repository: `mutations.json` of the `stage-harness` skill) | New values of `-AddonVisibleDemo`. From evaluate 200 the demo asks NGX for the optimal render size with the same parameter block it evaluates with, as Sons Of The Forest does; that call overwrites the output size in the block. They provoke bug G1 (the add-on recreated the upscaler at the render size). The demo logs what the block held before and after (`ngx_dx11_optimal_query`) and the harness requires it. Ten mutations were added, 10 of 10 detected |
@@ -317,7 +319,6 @@ Every skill, plugin, hook or tool that is created or changed for this project is
 | 2026-12-23 | Tool `Test-RepoHygiene.ps1` (same folder) | Changed. The vendored ImGui 19250 headers (`<parent repository>/external/reshade_imgui_19250/`) are checked by SHA256 instead of by line endings |
 | 2026-12-23 | Skill `stage-harness` | Changed. New section "Order of a closing": review before the freeze, only affected mutations while developing, one closing pass, a cold reviewer and Windows/DirectX detectors before it, real games only at the middle and end of a stage |
 | 2026-12-23 | Plugins `superpowers` and `ralph-loop` | Turned off for every project in the user settings (`~/.claude/settings.json`), and here also in the uncommitted `.claude/settings.local.json`. They were never used here. A new project asks four short questions first and turns one on only there, if it fits |
-| Planned | Personal skill `matta-prove-it-loop` | To be created when part 1_A closes: the work, review, freeze, verify and close cycle of this project, in general form |
 
 ## HOW TO
 **0. Install the `stage-harness` Claude Code skill (after cloning)**
@@ -334,7 +335,7 @@ The parent project also ships two hooks in `.claude/settings.json` (`.claude/hoo
 
 **I. Push changes in the NGX DLSS Demo**
 
-Each Stage uses one branch with the **same name in both repositories** (app and demo). Stage 1: `1_Add-on_nativo_x64`. Stage 2: `2_Puente_IPC_x86-x64`. In a new Stage, replace the branch name in the commands below (see IV in the app README).
+Each Stage uses one branch with the **same name in both repositories** (app and demo). Part 1_A: `1_Add-on_nativo_x64` (closed). Part 1_B: `1B_Add-on_x64_DX9-DX12_Vulkan`. Part 1_C: `1C_ReShade_6.9.1`. Stage 2: `2_Puente_IPC_x86-x64`. In a new Stage, replace the branch name in the commands below (see IV in the app README).
 
 #General location from Optiscaler as ReShade Addon to access NGX DLSS Demo folder
 ```bash
