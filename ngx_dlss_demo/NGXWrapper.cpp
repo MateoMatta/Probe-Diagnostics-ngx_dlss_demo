@@ -91,6 +91,39 @@ namespace
 }
 #endif
 
+#if USE_DX11
+#include <d3d12.h>
+namespace
+{
+    constexpr const wchar_t* rwForeignPath = L".";
+
+    // Test mode foreign_ngx: a module that is not Streamline starts NGX on D3D12 through the add-on's export, on a device
+    // of its own, and shuts that device down again. Frame generation must go on as before.
+    void CallAddonD3D12Ngx(const wchar_t* dataPath)
+    {
+        using InitExt = NVSDK_NGX_Result(NVSDK_CONV*)(unsigned long long, const wchar_t*, ID3D12Device*, NVSDK_NGX_Version,
+                                                      const NVSDK_NGX_FeatureCommonInfo*);
+        using Shutdown1 = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D12Device*);
+        const HMODULE addon = GetModuleHandleW(L"OptiScaler.addon64");
+        const HMODULE d3d12 = LoadLibraryW(L"d3d12.dll");
+        const auto create = d3d12 ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
+        const auto init = addon ? reinterpret_cast<InitExt>(GetProcAddress(addon, "NVSDK_NGX_D3D12_Init_Ext")) : nullptr;
+        const auto shutdown = addon ? reinterpret_cast<Shutdown1>(GetProcAddress(addon, "NVSDK_NGX_D3D12_Shutdown1")) : nullptr;
+        ID3D12Device* device = nullptr;
+        if (create == nullptr || init == nullptr || shutdown == nullptr ||
+            FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
+        {
+            donut::log::error("foreign_ngx: not possible (addon %p)", static_cast<void*>(addon));
+            return;
+        }
+        const NVSDK_NGX_Result started = init(APP_ID, dataPath, device, NVSDK_NGX_Version_API, nullptr);
+        const NVSDK_NGX_Result stopped = shutdown(device);
+        donut::log::info("foreign_ngx: init = 0x%08x, shutdown1 = 0x%08x", started, stopped);
+        device->Release();
+    }
+}
+#endif
+
 void NGXWrapper::InitializeNGX(nvrhi::IDevice* device, const wchar_t* rwLogsFolder)
 {
     NVSDK_NGX_Result Result = NVSDK_NGX_Result_Fail;
@@ -955,6 +988,8 @@ void NGXWrapper::EvaluateSuperSampling(nvrhi::ICommandList* commandList,
                         (flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0, s_createParams.Feature.InPerfQualityValue);
                     evalParams = m_ngxParameters;
                 }
+                if (testMode(L"foreign_ngx") && s_testEvaluate == kTestEvaluate)
+                    CallAddonD3D12Ngx(rwForeignPath);
                 temporal_diagnostics::log_dlss_result(static_cast<unsigned>(Result));
                 temporal_diagnostics::log_ngx_param_readback(evalParams, contract, unresolvedColorResource, resolvedColorResource,
                     depthResource, motionVectorsResource);

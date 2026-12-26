@@ -25,6 +25,10 @@ namespace
     FILE* s_file = nullptr;
     bool s_liveReport = false;
     std::map<std::tuple<std::string, std::string, int>, unsigned long long> s_counts;
+    // D3D12 errors also by the names of the resources in the text, so that one id on another resource is a message of its own.
+    constexpr size_t kResourceKeys = 256;
+    std::map<std::tuple<std::string, int, std::string>, unsigned long long> s_resourceCounts; // severity, id, names
+    bool s_resourceCapped = false;
     ComPtr<IDXGIAdapter> s_adapter;
     ComPtr<ID3D12DebugDevice> s_debugDevice; // obtained while the application's device exists
     thread_local bool s_inside = false;
@@ -93,6 +97,23 @@ namespace
         }
     }
 
+    // The quoted names in "of resource (0x<address>:'name')", in order, never the address (a command list or queue named
+    // elsewhere in the text is not the resource). A message without that phrase takes every quoted name after an address.
+    std::string resource_names(const std::string& line)
+    {
+        const char* marker = line.find("of resource (0x") != std::string::npos ? "of resource (0x" : "(0x";
+        std::string names;
+        for (size_t at = line.find(marker); at != std::string::npos; at = line.find(marker, at + 3))
+        {
+            const size_t paren = line.find("(0x", at), open = line.find(":'", paren);
+            const size_t end = open == std::string::npos ? std::string::npos : line.find("')", open + 2);
+            if (end == std::string::npos || line.find(')', paren) < open)
+                continue;
+            names += (names.empty() ? "'" : ",'") + line.substr(open + 2, end - open - 2) + "'";
+        }
+        return names.empty() ? std::string("none") : names;
+    }
+
     void record(const char* text)
     {
         std::string api;
@@ -120,7 +141,19 @@ namespace
             else if (severity == "CORRUPTION" || severity == "ERROR" || severity == "WARNING")
             {
                 const unsigned long long count = ++s_counts[{ api, severity, id }];
-                if (count == 1)
+                bool newResource = false;
+                if (api == "D3D12" && severity != "WARNING")
+                {
+                    const auto key = std::make_tuple(severity, id, resource_names(line));
+                    const auto known = s_resourceCounts.find(key);
+                    if (known != s_resourceCounts.end())
+                        ++known->second;
+                    else if (s_resourceCounts.size() < kResourceKeys)
+                        newResource = s_resourceCounts.emplace(key, 1).second;
+                    else
+                        s_resourceCapped = true;
+                }
+                if (count == 1 || newResource)
                 {
                     std::fprintf(s_file, "message api=%s severity=%s id=%d text=%s\n", api.c_str(), severity.c_str(), id, line.c_str());
                     if (api == "D3D12" && severity == "ERROR")
@@ -513,6 +546,10 @@ namespace debug_layers
         for (const auto& [key, count] : s_counts)
             std::fprintf(s_file, "count api=%s severity=%s id=%d count=%llu\n", std::get<0>(key).c_str(), std::get<1>(key).c_str(),
                 std::get<2>(key), count);
+        for (const auto& [key, count] : s_resourceCounts)
+            std::fprintf(s_file, "count_resource api=D3D12 severity=%s id=%d count=%llu resources=%s\n", std::get<0>(key).c_str(),
+                std::get<1>(key), count, std::get<2>(key).c_str());
+        std::fprintf(s_file, "resource_keys n=%zu capped=%u\n", s_resourceCounts.size(), s_resourceCapped ? 1u : 0u);
         std::fprintf(s_file, "finish keys=%zu\n", s_counts.size());
         std::fclose(s_file);
         s_file = nullptr;

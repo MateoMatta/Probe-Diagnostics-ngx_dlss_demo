@@ -15,6 +15,12 @@
 # multiplier: the count error of a 3 s window is under 1 percent, and 10 percent keeps x2, x3 and x4 apart. A generator that
 # offers one generated frame runs the same steps and is ONLY_X2 (never PASS). OPTISCALER_HARNESS_FG_INJECT adds test tokens
 # to these cases (mutations: fg_live_ignore = the count is not applied).
+# E1.14f: fg-live-xefg-mfg / fg-live-fsrfg-mfg are the live cases with a community nvngx_dlssg replacement (UNOFFICIAL,
+# unsigned DLL) under DLSS-G's Streamline, fg-mfg-smoke-* the short x2 runs of the same. The library comes from a stage overlay
+# (OptiScaler\custom\<name>\dlssg or OptiScaler\dlss-enabler-headless.dll). The live ones join the default selection only when
+# their library is staged, the smoke ones only by name. They require that THAT library generated (module path, evaluate
+# count) and a maximum of x4 or more: DLSS-G also reaches x4, so x4 alone proves nothing. Mutations: fg_provider_wrong,
+# fg_provider_max1, fg_no_redirect, fg_live_ignore, and an overlay without the library.
 # fg-xefg-restart (E1.14e1b): XeFG is created before the first DLSS evaluate, so the add-on keeps the game's depth / motion
 # vector flags in ReShade.ini for the next start. Three starts, no PresentMon: (1) section empty, OptiScaler.ini on auto:
 # created with the default, the difference is logged and stored; (2) created with the game's values; (3) DepthInverted=true
@@ -34,8 +40,20 @@ $fgCases = @(
     @{ Name = 'fg-xefg-restart'; Fg = 'xefg'; Inject = ''; Restart = $true },
     @{ Name = 'fg-live-dlssg'; Fg = 'dlssg'; Inject = 'fg_live'; Live = $true },
     @{ Name = 'fg-live-xefg'; Fg = 'xefg'; Inject = 'fg_live'; Live = $true },
-    @{ Name = 'fg-live-fsrfg'; Fg = 'fsrfg'; Inject = 'fg_live'; Live = $true }
+    @{ Name = 'fg-live-fsrfg'; Fg = 'fsrfg'; Inject = 'fg_live'; Live = $true },
+    @{ Name = 'fg-mfg-smoke-xefg'; Fg = 'dlssg'; Mfg = 'xefg'; Inject = ''; Explicit = $true },
+    @{ Name = 'fg-mfg-smoke-fsrfg'; Fg = 'dlssg'; Mfg = 'fsrfg'; Inject = ''; Explicit = $true },
+    @{ Name = 'fg-live-xefg-mfg'; Fg = 'dlssg'; Mfg = 'xefg'; Inject = 'fg_live'; Live = $true },
+    @{ Name = 'fg-live-fsrfg-mfg'; Fg = 'dlssg'; Mfg = 'fsrfg'; Inject = 'fg_live'; Live = $true },
+    # The program shuts NGX down and starts it again in the middle of the run (demo test mode shutdown_inline, evaluate 200):
+    # the replacement must be shut down with it, started again and generate afterwards. foreign: a module other than
+    # Streamline calls the add-on's D3D12 NGX Init / Shutdown1 meanwhile (demo test mode foreign_ngx): the provider stays.
+    @{ Name = 'fg-mfg-restart-xefg'; Fg = 'dlssg'; Mfg = 'xefg'; Inject = ''; NgxRestart = $true; DemoMode = 'shutdown_inline' },
+    @{ Name = 'fg-mfg-restart-fsrfg'; Fg = 'dlssg'; Mfg = 'fsrfg'; Inject = ''; NgxRestart = $true; DemoMode = 'shutdown_inline' },
+    @{ Name = 'fg-mfg-foreign-fsrfg'; Fg = 'dlssg'; Mfg = 'fsrfg'; Inject = ''; Explicit = $true; Foreign = $true; DemoMode = 'foreign_ngx' }
 )
+# Fg stays the generator the add-on reports (dlssg); the replacement goes only into the environment variable.
+$xefgLibraries = 'XeMFG XMX', 'dlssg-to-xefg' # the first staged one is used
 $livePlan = 2, 4, 2, 4, 2, 4, 2, 4, 2, 4, 2
 $liveMenuToggle = 3, 5, 7, 9 # open at 3, closed at 5, open at 7, closed at 9 (phase index from 0)
 $liveResizeAt = 6      # larger
@@ -138,7 +156,7 @@ function Assert-FrameGenPhases($fgCase, [string]$directory, [string[]]$fg, [stri
     if ($maxLines.Count -ne 1 -or $maxLines[0] -notmatch "phase=max output=$($fgCase.Fg) max_frames=(\d+) source=(\w+)") { throw "${name}: no single line with the generator's maximum" }
     $max = [int]$Matches[1]; $source = $Matches[2]
     # DLSS-G offers x4 on this GPU (RTX 5070): less is a regression, not a generator that only does x2.
-    if ($fgCase.Fg -eq 'dlssg' -and $max -lt 3) { throw "${name}: DLSS-G offers at most $($max + 1)x, at least 4x expected on this GPU" }
+    if ($fgCase.Fg -eq 'dlssg' -and -not $fgCase.Mfg -and $max -lt 3) { throw "${name}: DLSS-G offers at most $($max + 1)x, at least 4x expected on this GPU" }
     $phaseFile = Join-Path $directory 'fg-phases.txt'
     if (-not (Test-Path -LiteralPath $phaseFile)) { throw "${name}: fg-phases.txt missing" }
     $phases = @([IO.File]::ReadAllLines($phaseFile) | Where-Object { $_ })
@@ -207,6 +225,7 @@ function Assert-FrameGenPhases($fgCase, [string]$directory, [string[]]$fg, [stri
         if ($fgCase.Fg -eq 'dlssg' -and $unfocused -eq $wrong.Count) { Write-Host "FG_COUNT case=$name verdict=unverified reason=not_foreground"; return 'UNVERIFIED' }
         throw "${name}: presented / program frames are not the multiplier asked for ($($wrong -join '; '))"
     }
+    if ($fgCase.Mfg -and $max -lt 3) { throw "${name}: the replacement offers at most $($max + 1)x, at least 4x expected" }
     if ($max -lt 3) {
         Write-Host "FG_COUNT case=$name verdict=only_x2 max_frames=$max source=$source x4=not_offered"
         if ($max -ne 1) { throw "${name}: maximum $max is neither one frame nor three or more" }
@@ -225,6 +244,99 @@ if ($AddonFrameGenCase) {
     $fgCases = @($fgCases | Where-Object { $wanted -contains $_.Name })
 }
 
+# The staged replacement of a mfg case: the custom folder's name (XeFG) and the library file, or $null when not staged.
+function Get-MfgLibrary($fgCase) {
+    $optiscaler = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $Executable).Path) 'OptiScaler'
+    if ($fgCase.Mfg -eq 'fsrfg') {
+        $file = Join-Path $optiscaler 'dlss-enabler-headless.dll'
+        if (Test-Path -LiteralPath $file) { return @{ Folder = ''; File = $file } }
+        return $null
+    }
+    foreach ($folder in $xefgLibraries) {
+        $file = @(Get-ChildItem -LiteralPath (Join-Path $optiscaler "custom\$folder\dlssg") -Filter '*.dll' -ErrorAction SilentlyContinue)
+        if ($file.Count -eq 1) { return @{ Folder = $folder; File = $file[0].FullName } }
+    }
+    return $null
+}
+
+function Get-MfgVariable($fgCase) {
+    if ($fgCase.Mfg -eq 'fsrfg') { return 'dlssg+arturs' }
+    $library = Get-MfgLibrary $fgCase
+    return "dlssg+custom:$(if ($library) { $library.Folder } else { $xefgLibraries[0] })"
+}
+
+if (-not $AddonFrameGenCase) {
+    if (-not $Replay) {
+        foreach ($case in @($fgCases | Where-Object { $_.Mfg -and -not $_.Explicit -and -not (Get-MfgLibrary $_) })) { Write-Host "FG_NOT_STAGED case=$($case.Name)" }
+    }
+    # A replacement case whose library is not staged, and the smoke ones, are not part of this run: not counted as skipped.
+    $fgCases = @($fgCases | Where-Object { -not $_.Explicit -and (-not $_.Mfg -or $(if ($Replay) { Test-Path -LiteralPath (Join-Path $output $_.Name) } else { Get-MfgLibrary $_ })) })
+}
+
+# What the add-on log must say when a replacement generates.
+function Assert-FrameGenReplacement($fgCase, [string[]]$fg) {
+    $name = $fgCase.Name
+    $kind = if ($fgCase.Mfg -eq 'fsrfg') { 'arturs' } else { 'custom' }
+    $provider = @($fg | Where-Object { $_ -match 'phase=provider requested=' })
+    if ($provider.Count -lt 1) { throw "${name}: no line saying which library generates" }
+    foreach ($line in $provider) {
+        if ($line -notmatch "phase=provider requested=$kind name=`"([^`"]*)`" real=$kind result=ok reason=none max_frames=(\d+) version=[\d.]+ path=`"([^`"]+)`"") { throw "${name}: the library in use is not the one asked for: $line" }
+        $folder = $Matches[1]; $max = [int]$Matches[2]; $path = $Matches[3]
+        $expected = if ($kind -eq 'arturs') { '\\OptiScaler\\dlss-enabler-headless\.dll$' } else { "\\OptiScaler\\custom\\$([regex]::Escape($folder))\\dlssg\\[^\\]+\.dll$" }
+        if ($path -notmatch $expected) { throw "${name}: unexpected library path $path" }
+        if ($kind -eq 'custom' -and $xefgLibraries -notcontains $folder) { throw "${name}: unknown custom library $folder" }
+        if ($max -lt 3) { throw "${name}: the replacement offers at most $($max + 1)x, at least 4x expected" }
+    }
+    if (-not @($fg | Where-Object { $_ -match 'phase=redirect_patched module=sl\.common\.dll entries=[1-9]' }).Count) { throw "${name}: sl.common was not redirected" }
+    if (-not @($fg | Where-Object { $_ -match 'phase=redirect result=ok ' }).Count) { throw "${name}: no redirection" }
+    if (-not @($fg | Where-Object { $_ -match 'phase=redirect_call function=LoadLibrary\w+ name=_?nvngx\.dll caller=sl\.common\.dll answer=addon' }).Count) { throw "${name}: Streamline never asked this module for the NGX core" }
+    if (-not @($fg | Where-Object { $_ -match 'phase=provider_create result=0x00000001' }).Count) { throw "${name}: the replacement created no feature" }
+    if (@($fg | Where-Object { $_ -match 'phase=(provider|replacement) .*result=(error|refused)|phase=disabled .*result=error' }).Count) { throw "${name}: the add-on reported the replacement as failed" }
+    $summary = @($fg | Where-Object { $_ -match 'phase=provider_summary creates=(\d+) evaluates=(\d+) evaluate_failures=(\d+) releases=(\d+) ' })
+    if ($summary.Count -ne 1 -or $summary[0] -notmatch 'creates=(\d+) evaluates=(\d+) evaluate_failures=(\d+) ') { throw "${name}: no provider summary" }
+    if ([uint64]$Matches[2] -eq 0) { throw "${name}: the replacement was never asked to generate (NVIDIA's DLSS-G did, or nothing)" }
+    if ([uint64]$Matches[3] -ne 0) { throw "${name}: $($Matches[3]) evaluate(s) of the replacement failed" }
+    Write-Host "FG_PROVIDER case=$name unofficial_dll=1 evaluates=$($Matches[2]) $($provider[0] -replace '^.*phase=provider ', '')"
+    if ($fgCase.NgxRestart) {
+        foreach ($wanted in 'phase=provider_shutdown reason=host_ngx_shutdown result=0x00000001 ', 'phase=provider_restart evaluates_before=',
+            'phase=enabled reason=host_ngx_restarted ') {
+            if (-not @($fg | Where-Object { $_ -match $wanted }).Count) { throw "${name}: no '$wanted' line: the replacement was not restarted with the program's NGX" }
+        }
+        if (@($fg | Where-Object { $_ -match 'phase=provider_init result=ok ' }).Count -ne 2) { throw "${name}: expected the provider's start and one start again" }
+        if (@($fg | Where-Object { $_ -match 'phase=provider_create result=0x00000001' }).Count -lt 2) { throw "${name}: no feature created after the restart" }
+        $before = [uint64](@($fg | Where-Object { $_ -match 'phase=provider_restart ' })[0] -replace '^.*evaluates_before=', '')
+        $after = [uint64]($summary[0] -replace '^.*evaluates=(\d+) .*$', '$1')
+        if ($after -le $before + 100) { throw "${name}: the replacement did not generate after the restart (before $before, total $after)" }
+        Write-Host "FG_RESTART case=$name evaluates_before=$before evaluates_total=$after"
+    }
+    if ($fgCase.Foreign) {
+        if (-not @($fg | Where-Object { $_ -match 'phase=foreign_ngx entry=Init_Ext ' }).Count -or -not @($fg | Where-Object { $_ -match 'phase=foreign_ngx entry=Shutdown1 ' }).Count) { throw "${name}: the other module's Init / Shutdown1 were not kept away from the provider" }
+        # The program's own NGX shutdown (at exit) shuts the provider down once, after it gave the feature back.
+        $own = @($fg | Where-Object { $_ -match 'phase=disabled reason=host_ngx_shutdown |phase=provider_shutdown ' })
+        if (@($fg | Where-Object { $_ -match 'phase=provider_init ' }).Count -ne 1 -or ($own.Count -and ($own.Count -ne 2 -or $own[0] -notmatch 'phase=disabled '))) { throw "${name}: the other module's calls touched the provider" }
+        $evaluated = [uint64]($summary[0] -replace '^.*evaluates=(\d+) .*$', '$1')
+        if ($evaluated -le 400) { throw "${name}: the replacement stopped generating after the other module's calls ($evaluated evaluates)" }
+    }
+    if ($summary[0] -notmatch ' stale_calls=0 ') { throw "${name}: calls reached the replacement while it was shut down: $($summary[0])" }
+    $others = if ($fgCase.Foreign) { '[1-9]\d*' } else { '0' }
+    $redirect = @($fg | Where-Object { $_ -match "phase=redirect_summary .*other_callers=$others\s*$" })
+    if ($redirect.Count -ne 1) { throw "${name}: NGX calls from outside Streamline, or no redirection summary" }
+    if (-not @($fg | Where-Object { $_ -match 'phase=redirect_restored patched=(\d+) restored=\1\s*$' }).Count) { throw "${name}: import entries not restored" }
+    if ($fgCase.Live) {
+        # One line per change of the count, each covering the phase before it.
+        $counts = @($fg | Where-Object { $_ -match 'phase=provider_count ' })
+        if ($counts.Count -ne $livePlan.Count - 1) { throw "${name}: $($counts.Count) provider counts, expected $($livePlan.Count - 1)" }
+        $previous = [uint64]0
+        for ($i = 0; $i -lt $counts.Count; $i++) {
+            if ($counts[$i] -notmatch 'phase=provider_count evaluates=(\d+) failures=0 max_index=(\d+)') { throw "${name}: provider count $($i + 1): $($counts[$i])" }
+            $total = [uint64]$Matches[1]; $index = [int]$Matches[2]
+            if ($total -le $previous) { throw "${name}: the replacement generated nothing in phase $i" }
+            if ($livePlan[$i] -eq 4 -and $index -ne 3) { throw "${name}: phase $i (x4) reached generated frame $index of 3" }
+            $previous = $total
+        }
+    }
+}
+
 function Remove-AddonSettings([string]$appDirectory) {
     $reshadeIni = Join-Path $appDirectory 'ReShade.ini'
     if (-not (Test-Path -LiteralPath $reshadeIni)) { return }
@@ -240,8 +352,16 @@ function Invoke-FrameGenCase($fgCase, [string]$directory, [bool]$keepSettings = 
     $appDirectory = Split-Path -Parent (Resolve-Path -LiteralPath $Executable).Path
     New-Item -ItemType Directory -Path $directory | Out-Null
     $inject = $fgCase.Inject
-    if ($fgCase.Live -and $env:OPTISCALER_HARNESS_FG_INJECT) { $inject += ",$env:OPTISCALER_HARNESS_FG_INJECT" }
-    $set = @{ OPTISCALER_ADDON_MODE = 'visible'; OPTISCALER_ADDON_FG = $fgCase.Fg; OPTISCALER_ADDON_TEST_INJECT = $inject
+    if (($fgCase.Live -or $fgCase.Mfg) -and $env:OPTISCALER_HARNESS_FG_INJECT) { $inject += ",$env:OPTISCALER_HARNESS_FG_INJECT" }
+    $variable = $fgCase.Fg
+    if ($fgCase.Mfg) {
+        $variable = Get-MfgVariable $fgCase
+        $library = Get-MfgLibrary $fgCase
+        $described = if ($library) { "file=$($library.File) sha256=$((Get-FileHash -LiteralPath $library.File -Algorithm SHA256).Hash)" } else { 'file=none' }
+        [IO.File]::WriteAllLines((Join-Path $directory 'fg-library.txt'), [string[]]@("unofficial_dll=1 $described"))
+        Write-Host "FG_LIBRARY case=$($fgCase.Name) unofficial_dll=1 $described"
+    }
+    $set = @{ OPTISCALER_ADDON_MODE = 'visible'; OPTISCALER_ADDON_FG = $variable; OPTISCALER_DEMO_TEST_MODE = [string]$fgCase.DemoMode; OPTISCALER_ADDON_TEST_INJECT = $inject
         OPTISCALER_ADDON_UPSCALER = ''; OPTISCALER_DEMO_TRACE = ''; DONUT_MEDIA_PATH = (Resolve-Path -LiteralPath $MediaPath).Path
         OPTISCALER_DEMO_DEBUG_LAYERS = $(if ($DebugLayers) { Join-Path $directory 'debug-layers.txt' } else { '' }) }
     foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name, $(if ($set[$name]) { $set[$name] } else { $null }), 'Process') }
@@ -397,7 +517,9 @@ function Assert-FrameGenCase($fgCase, [string]$directory) {
     }
     else {
         $count = { param($pattern) @($fg | Where-Object { $_ -match $pattern }).Count }
-        if ((& $count "phase=config output=$($fgCase.Fg) replacement=none\s*$") -ne 1) { throw "${name}: expected one config line for $($fgCase.Fg)" }
+        $replacement = if (-not $fgCase.Mfg) { 'none\s*$' } elseif ($fgCase.Mfg -eq 'fsrfg') { 'arturs\s*$' } else { 'custom name="[^"]+"\s*$' }
+        if ((& $count "phase=config output=$($fgCase.Fg) replacement=$replacement") -ne 1) { throw "${name}: expected one config line for $($fgCase.Fg)" }
+        if ($fgCase.Mfg) { Assert-FrameGenReplacement $fgCase $fg }
         if ((& $count 'phase=hook result=ok ') -ne 1) { throw "${name}: factory hook not installed" }
         if ((& $count 'phase=unhooked result=ok\s*$') -ne 1) { throw "${name}: factory hook not removed" }
         if ((& $count 'phase=shutdown swapchain_alive=0 ') -ne 1) { throw "${name}: FG swapchain alive at shutdown" }
@@ -413,6 +535,8 @@ function Assert-FrameGenCase($fgCase, [string]$directory) {
         if ($coreLogs.Count -ne 1) { throw "${name}: expected one core log, found $($coreLogs.Count)" }
         $coreErrors = @([IO.File]::ReadAllLines($coreLogs[0].FullName) | Where-Object { $_ -match '^\[[0-9:.]+\] \[[EC]\] ' })
         if ($coreErrors.Count) { throw "${name}: $($coreErrors.Count) error line(s) in the core log; first: $($coreErrors[0])" }
+        # NVIDIA's own generator writes this line when Streamline creates it, whatever the add-on's counters say.
+        if ($fgCase.Mfg -and @([IO.File]::ReadAllLines($coreLogs[0].FullName) | Where-Object { $_ -match '\[FrameGeneration\].*Creating feature' }).Count) { throw "${name}: NVIDIA's DLSS-G created its generator" }
         if ($injected) {
             if ((& $count "phase=failed output=$($fgCase.Fg) step=wrapper hr=0x[0-9A-F]+ result=normal_swapchain") -lt 1) { throw "${name}: injected failure not reported" }
             if ((& $count 'phase=created ') -ne 0) { throw "${name}: FG swapchain reported created despite the injected failure" }
@@ -432,6 +556,27 @@ function Assert-FrameGenCase($fgCase, [string]$directory) {
         $messages = @([IO.File]::ReadAllLines($debug))
         if (-not @($messages | Where-Object { $_ -match '^finish\b' }).Count) { throw "${name}: debug-layers.txt has no finish line" }
         $errors = @($messages | Where-Object { $_ -match '^message .*severity=(ERROR|CORRUPTION)' })
+        if ($fgCase.Mfg -eq 'fsrfg') {
+            # DLSS Enabler 4.8.11 (closed) mistracks the state of textures of its own FSR 3 interpolation (FI_*): those
+            # errors are said, not hidden, and any other id or resource still fails.
+            # Only with the demo's per-resource counts (resource_keys line, not capped): without them one FI_* message could
+            # stand for the same id on another resource, so an older log gets no exception and fails.
+            $own = @()
+            if (@($messages | Where-Object { $_ -cmatch '^resource_keys n=\d+ capped=0$' }).Count -eq 1) {
+                foreach ($id in 527, 538) {
+                    $total = @($messages | Where-Object { $_ -cmatch "^count api=D3D12 severity=ERROR id=$id count=(\d+)$" } | ForEach-Object { [uint64]($_ -replace '^.*count=', '') })
+                    $explained = [uint64]0; $other = 0
+                    foreach ($line in @($messages | Where-Object { $_ -cmatch "^count_resource api=D3D12 severity=ERROR id=$id " })) {
+                        if ($line -cmatch "count=(\d+) resources='FI_\w+'(,'FI_\w+')*$") { $explained += [uint64]$Matches[1] } else { $other++ }
+                    }
+                    if ($total.Count -eq 1 -and $other -eq 0 -and $explained -eq $total[0]) {
+                        $own += @($errors | Where-Object { $_ -cmatch "^message api=D3D12 severity=ERROR id=$id " })
+                        Write-Host "FG_LIBRARY_ERRORS case=$name id=$id count=$explained resources=FI_* source=third_party_library"
+                    }
+                }
+            } else { Write-Host "FG_LIBRARY_ERRORS case=$name exception=not_applied reason=no_per_resource_counts" }
+            $errors = @($errors | Where-Object { $own -notcontains $_ })
+        }
         if ($errors.Count) { throw "${name}: $($errors.Count) debug layer error(s); first: $($errors[0])" }
     }
     if ($fgCase.Live) { return Assert-FrameGenPhases $fgCase $directory $fg $monitor }
