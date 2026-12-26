@@ -1,7 +1,8 @@
 // SceneBench.cpp - see SceneBench.h. Grammar of OPTISCALER_DEMO_SCENE_BENCH (semicolon separated):
 //   beam=regular | beam=random | speed=N | hud=text | hud=moving | particles | fire | fire=light | lamp | spot |
 //   light=fixed | light=dynamic | shadow=beam | shadow=light | wall | cables | glass | turn[=h|v|d1|d2] | pan[=h|v|d1|d2] | cut=N | all |
-//   dump=<folder> | frames=A/B/C | exit=N
+//   dump=<folder> | frames=A/B/C | exit=N | layers=colour/colour_hud/depth/mv_game/mv_true/region (what a dump writes; all
+//   of them without the token; the json header is always written)
 #include "SceneBench.h"
 
 #include <d3d11.h>
@@ -209,6 +210,7 @@ struct Bench::Impl
     bool resizePending = false;
     std::wstring dump;
     std::vector<uint64_t> dumpFrames, stops;
+    unsigned layers = 63; // bit per layer, in the order of kLayerNames
 
     // State.
     uint64_t frame = 0;
@@ -882,12 +884,12 @@ struct Bench::Impl
         compose(f, previous, mv, region);
         std::filesystem::create_directories(dump);
         const std::wstring stem = dump + L"\\f" + std::to_wstring(f.number);
-        write(stem + L"_colour.raw", f.colour);
-        write(stem + L"_colour_hud.raw", f.colourHud);
-        write(stem + L"_depth.raw", f.depth);
-        write(stem + L"_mv_game.raw", f.mvGame);
-        write(stem + L"_mv_true.raw", mv);
-        write(stem + L"_region.raw", region);
+        if (layers & 1) write(stem + L"_colour.raw", f.colour);
+        if (layers & 2) write(stem + L"_colour_hud.raw", f.colourHud);
+        if (layers & 4) write(stem + L"_depth.raw", f.depth);
+        if (layers & 8) write(stem + L"_mv_game.raw", f.mvGame);
+        if (layers & 16) write(stem + L"_mv_true.raw", mv);
+        if (layers & 32) write(stem + L"_region.raw", region);
         uint64_t counts[RegionCount] = {}, invalid = 0;
         for (size_t i = 0; i < region.size(); ++i)
         {
@@ -1034,6 +1036,23 @@ std::unique_ptr<Bench> Bench::FromEnvironment(nvrhi::IDevice* device, std::share
                 const uint64_t number = positive(value.substr(at, slash - at));
                 known = number != 0;
                 s.dumpFrames.push_back(number);
+                at = slash + 1;
+            }
+        }
+        else if (key == L"layers")
+        {
+            static const wchar_t* const kLayerNames[] = { L"colour", L"colour_hud", L"depth", L"mv_game", L"mv_true", L"region" };
+            s.layers = 0;
+            for (size_t at = 0; known && at <= value.size();)
+            {
+                const size_t slash = std::min(value.find(L'/', at), value.size());
+                const std::wstring name = value.substr(at, slash - at);
+                unsigned bit = 0;
+                for (int i = 0; i < 6; ++i)
+                    if (name == kLayerNames[i])
+                        bit = 1u << i;
+                known = bit != 0;
+                s.layers |= bit;
                 at = slash + 1;
             }
         }
@@ -1272,6 +1291,13 @@ void Bench::DrawHud(nvrhi::ICommandList* commandList, const IView& view, nvrhi::
     Impl& s = *m;
     s.buildHud(view);
     nvrhi::ITexture* texture = backBuffer->GetDesc().colorAttachments[0].texture;
+    // The scene frame number on the back buffer: the add-on's diagnostic capture names its pictures by it.
+    static const GUID frameTag = { 0x6d1f4a52, 0x0b3e, 0x4c8d, { 0x9a, 0x21, 0x5e, 0x07, 0xc4, 0x9b, 0x36, 0xf1 } };
+    if (auto* resource = static_cast<ID3D11Resource*>(texture->getNativeObject(nvrhi::ObjectTypes::D3D11_Resource).pointer))
+    {
+        const uint64_t number = s.frame;
+        resource->SetPrivateData(frameTag, sizeof(number), &number);
+    }
     if (s.wantsCapture())
         s.copy(s.sColour, texture);
     if (s.hud.empty())

@@ -233,8 +233,22 @@ param(
     # -SceneBenchReference is the demo built from the previous commit, for check B1.
     [switch]$SceneBenchOnly,
     [string]$SceneBenchCase = '',
-    [string]$SceneBenchReference = ''
+    [string]$SceneBenchReference = '',
+
+    # E1.14f: opt-in comparison of the upscalers on the scene bench (Harness.Compare.ps1, one case, runs and exits). Needs
+    # the window on screen. -ComparePresentMon = PresentMon executable (asks for elevation) for the reported frame rates.
+    [switch]$CompareOnly,
+    [string]$ComparePresentMon = '',
+
+    # E1.14f diagnostic round: what each bench effect writes and NativeSR's own capture (Harness.Diag.ps1, runs and exits).
+    [switch]$DiagOnly,
+    [string]$DiagCase = ''
 )
+
+# The case and reference switches of the self-contained modes would otherwise be ignored and the whole suite would start.
+if ($DiagCase -and -not $DiagOnly) { throw '-DiagCase needs -DiagOnly' }
+if ($ComparePresentMon -and -not $CompareOnly) { throw '-ComparePresentMon needs -CompareOnly' }
+if (($SceneBenchCase -or $SceneBenchReference) -and -not $SceneBenchOnly) { throw '-SceneBenchCase and -SceneBenchReference need -SceneBenchOnly' }
 
 # E1.12: mechanical extraction. The body of V2 now lives in dot-sourced parts under .\harness\ (run in THIS script scope, so
 # $script: variables, $PSBoundParameters and the case loop behave exactly as in the monolith). Archived V2: archive\dx11-diagnostic-harness-V2.ps1.
@@ -267,6 +281,14 @@ if ($AddonNativeSROnly) {   # E1.14f1: self-contained cases; nothing below appli
 if ($SceneBenchOnly) {   # E1.14f scene bench: self-contained cases; nothing below applies to them
     . (Join-Path $HarnessParts 'Harness.SceneBench.ps1')
     exit $script:SceneBenchExitCode
+}
+if ($CompareOnly) {   # E1.14f upscaler comparison: self-contained case; nothing below applies to it
+    . (Join-Path $HarnessParts 'Harness.Compare.ps1')
+    exit $script:CompareExitCode
+}
+if ($DiagOnly) {   # E1.14f diagnostic round: self-contained cases; nothing below applies to them
+    . (Join-Path $HarnessParts 'Harness.Diag.ps1')
+    exit $script:DiagExitCode
 }
 if ($RenderDocCaptureOnly) { exit $script:RenderDocExitCode }   # E1.12: the part cannot exit the entry script itself
 $harnessExitCode = 0

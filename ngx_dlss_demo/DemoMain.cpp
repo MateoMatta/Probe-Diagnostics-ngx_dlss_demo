@@ -667,6 +667,9 @@ private:
     uint64_t                            m_DiagnosticObjectFrame = 0;
     // E1.14f scene bench: null unless OPTISCALER_DEMO_SCENE_BENCH is set.
     std::unique_ptr<scene_bench::Bench> m_Bench;
+    // E1.14f comparison: set by quality= of OPTISCALER_DEMO_SR_TEST; the last sr_render line printed.
+    bool                                m_SrReportQuality = false;
+    std::string                         m_SrLastRender;
     uint64_t                            m_DiagnosticResetFrame = 0;
     std::mt19937                        m_DiagnosticRandom { 0x5EEDu };
     float2                              m_DiagnosticRandomStart = float2(0.f);
@@ -791,6 +794,33 @@ public:
         m_CommandList = GetDevice()->createCommandList();
 
         m_Camera.SetMoveSpeed(3.0f);
+
+        // E1.14f comparison: OPTISCALER_DEMO_SR_TEST quality=performance|balanced|quality|ultraperformance picks the DLSS mode
+        // from outside and makes the demo print what it really renders (sr_render lines). An unknown name ends the program.
+        {
+            wchar_t value[256] = {};
+            const DWORD size = GetEnvironmentVariableW(L"OPTISCALER_DEMO_SR_TEST", value, 256);
+            const std::wstring text = size != 0 && size < 256 ? L";" + std::wstring(value) + L";" : std::wstring();
+            const size_t at = text.find(L";quality=");
+            if (at != std::wstring::npos)
+            {
+                const std::wstring name = text.substr(at + 9, text.find(L';', at + 1) - at - 9);
+                // The order of PERF_QUALITY_LIST.
+                static const wchar_t* const names[] = { L"performance", L"balanced", L"quality", L"ultraperformance" };
+                int index = -1;
+                for (int i = 0; i < 4; ++i)
+                    if (name == names[i])
+                        index = i;
+                if (index < 0)
+                {
+                    printf("sr_error quality=%ls\n", name.c_str());
+                    fflush(stdout);
+                    ExitProcess(3);
+                }
+                m_ui.PerfModeListIdx = index;
+                m_SrReportQuality = true;
+            }
+        }
 
 #if USE_DX11
         m_Bench = scene_bench::Bench::FromEnvironment(GetDevice(), m_CommonPasses, m_ShaderFactory);
@@ -2445,6 +2475,22 @@ public:
             log::warning("DLSS is not available.  NGX wasn't initialized, or scale factor recommended DLSS to be off as perf too high.");
             m_ui.AntiAliasingMode = UIData::AntiAliasingMode::TEMPORAL;
             diagnosticAaFallback = true;
+        }
+
+        if (m_SrReportQuality)
+        {
+            char line[128];
+            sprintf_s(line, "mode=%s quality=%s render=%dx%d output=%dx%d",
+                      m_ui.AntiAliasingMode == UIData::AntiAliasingMode::DLSS ? "DLSS" :
+                      m_ui.AntiAliasingMode == UIData::AntiAliasingMode::TEMPORAL ? "TemporalAA" : "None",
+                      m_ui.PERF_QUALITY_LIST[m_ui.PerfModeListIdx].PerfQualityText, renderSize.x, renderSize.y,
+                      displaySize.x, displaySize.y);
+            if (m_SrLastRender != line)
+            {
+                m_SrLastRender = line;
+                printf("sr_render %s\n", line);
+                fflush(stdout);
+            }
         }
 
 #if USE_DX11

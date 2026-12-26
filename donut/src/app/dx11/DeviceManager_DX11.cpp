@@ -40,6 +40,8 @@ using namespace donut::app;
 // E1.14f1, opt-in OPTISCALER_DEMO_SR_TEST (semicolon separated, off by default): a game that renders at a fixed size whatever
 // its window is. bb=WxH (back buffer), style=borderless (window covers the monitor), create_fs (swapchain created in
 // exclusive fullscreen at bb), ui=0 (DemoMain: no demo UI). The game's own view of its window is printed as sr_state lines.
+// tearing: the swapchain allows tearing and presents with it when V-sync is off (else a windowed flip swapchain is held
+// to twice the refresh rate).
 static std::wstring SrTestSetting()
 {
     wchar_t value[256] = {};
@@ -625,6 +627,8 @@ bool DeviceManager_DX11::CreateDeviceAndSwapChain()
 
     if (srTest.find(L";format=srgb;") != std::wstring::npos)
         m_SwapChainDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    if (srTest.find(L";tearing;") != std::wstring::npos)
+        m_SwapChainDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
     UINT createFlags = 0;
     if (m_DeviceParams.enableDebugRuntime)
@@ -882,8 +886,24 @@ void DeviceManager_DX11::Present()
         };
         s_srPrevious = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(m_hWnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&SrSizeProc)));
     }
-    m_SwapChain->Present(m_DeviceParams.vsyncEnabled ? 1 : 0, 0);
+    // Tearing is refused in exclusive fullscreen (DXGI_ERROR_INVALID_CALL: nothing would be shown), so it is asked then.
+    UINT presentFlags = 0;
+    if (!m_DeviceParams.vsyncEnabled && (m_SwapChainDesc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING))
+    {
+        BOOL exclusive = FALSE;
+        if (FAILED(m_SwapChain->GetFullscreenState(&exclusive, nullptr)) || !exclusive)
+            presentFlags = DXGI_PRESENT_ALLOW_TEARING;
+    }
+    const HRESULT presented = m_SwapChain->Present(m_DeviceParams.vsyncEnabled ? 1 : 0, presentFlags);
     s_srInPresent = false;
+    // A refused present shows nothing and changes no figure of the demo: said once under SR_TEST.
+    static bool presentFailureSaid = false;
+    if (FAILED(presented) && !presentFailureSaid && !SrTestSetting().empty())
+    {
+        presentFailureSaid = true;
+        printf("sr_present_failed hr=0x%08lX\n", presented);
+        fflush(stdout);
+    }
 
     static const bool srState = !SrTestSetting().empty();
     static unsigned frame = 0;
