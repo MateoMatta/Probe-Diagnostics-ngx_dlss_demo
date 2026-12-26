@@ -427,6 +427,10 @@ const DeviceCreationParameters& DeviceManager::GetDeviceParams()
     return m_DeviceParams;
 }
 
+#if USE_DX11
+bool SrTestSize(int& width, int& height); // DeviceManager_DX11.cpp
+#endif
+
 void DeviceManager::UpdateWindowSize()
 {
     int width;
@@ -441,6 +445,9 @@ void DeviceManager::UpdateWindowSize()
     }
 
     m_windowVisible = true;
+#if USE_DX11
+    SrTestSize(width, height); // OPTISCALER_DEMO_SR_TEST bb=WxH: the game keeps its own size
+#endif
 
     if (m_DeviceParams.backBufferWidth != width || m_DeviceParams.backBufferHeight != height)
     {

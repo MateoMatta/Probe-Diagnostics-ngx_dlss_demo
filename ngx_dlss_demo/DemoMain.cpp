@@ -46,6 +46,9 @@
 #if !__linux__
 #include <nvapi.h>
 #if defined(_WIN32) && USE_DX11
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3.h>
+#include <GLFW/glfw3native.h>
 #include "DebugLayers.h"
 #endif
 #endif
@@ -816,6 +819,8 @@ public:
 
     // E1.14e1b, OPTISCALER_DEMO_MENU_TEST: input=<file> records every key and mouse event the game receives (the evidence
     // that an add-on menu keeps them from the game), cursor=hidden|disabled is a game that hides or captures the mouse.
+    double m_SrMouseX = 0.0, m_SrMouseY = 0.0;
+
     static std::wstring MenuTestValue(const wchar_t* key)
     {
         wchar_t value[512] = {};
@@ -866,6 +871,8 @@ public:
     virtual bool MousePosUpdate(double xpos, double ypos) override
     {
         LogGameInput("move", static_cast<int>(xpos), static_cast<int>(ypos));
+        m_SrMouseX = xpos;
+        m_SrMouseY = ypos;
         m_Camera.MousePosUpdate(xpos, ypos);
         return true;
     }
@@ -885,6 +892,44 @@ public:
     virtual bool MouseButtonUpdate(int button, int action, int mods) override
     {
         LogGameInput("button", button, action);
+        static const std::wstring srTest = [] { wchar_t value[256] = {}; const DWORD size = GetEnvironmentVariableW(
+            L"OPTISCALER_DEMO_SR_TEST", value, 256); return size != 0 && size < 256 ? std::wstring(value) : std::wstring(); }();
+        if (!srTest.empty() && action == GLFW_PRESS)
+        {
+            // E1.14f1: which pixel of the game's image got the click, as a game would compute it: from the cursor it polls
+            // and from the position in the window messages, over the client size it sees.
+            HWND window = glfwGetWin32Window(GetDeviceManager()->GetWindow());
+            POINT poll = {};
+            RECT client = {};
+            GetCursorPos(&poll);
+            const POINT screen = poll;
+            ScreenToClient(window, &poll);
+            GetClientRect(window, &client);
+            int width = 0, height = 0;
+            GetDeviceManager()->GetWindowDimensions(width, height);
+            if (client.right > 0 && client.bottom > 0)
+            {
+                // The two other ways a program asks where the cursor is.
+                CURSORINFO info = { sizeof(info) };
+                GetCursorInfo(&info);
+                POINT other = info.ptScreenPos;
+                const DWORD packed = GetMessagePos();
+                POINT queued = { static_cast<short>(LOWORD(packed)), static_cast<short>(HIWORD(packed)) };
+                ScreenToClient(window, &other);
+                ScreenToClient(window, &queued);
+                printf("sr_click_other pixel_info=%d,%d pixel_msgpos=%d,%d\n",
+                       static_cast<int>(static_cast<double>(other.x) * width / client.right),
+                       static_cast<int>(static_cast<double>(other.y) * height / client.bottom),
+                       static_cast<int>(static_cast<double>(queued.x) * width / client.right),
+                       static_cast<int>(static_cast<double>(queued.y) * height / client.bottom));
+                printf("sr_click msg=%.0f,%.0f poll=%ld,%ld screen=%ld,%ld client=%ldx%ld bb=%dx%d pixel_msg=%d,%d pixel_poll=%d,%d\n",
+                       m_SrMouseX, m_SrMouseY, poll.x, poll.y, screen.x, screen.y, client.right, client.bottom, width, height,
+                       static_cast<int>(m_SrMouseX * width / client.right), static_cast<int>(m_SrMouseY * height / client.bottom),
+                       static_cast<int>(static_cast<double>(poll.x) * width / client.right),
+                       static_cast<int>(static_cast<double>(poll.y) * height / client.bottom));
+            }
+            fflush(stdout);
+        }
         m_Camera.MouseButtonUpdate(button, action, mods);
         return true;
     }
@@ -927,20 +972,43 @@ public:
         m_Camera.Animate(fElapsedTimeSeconds);
         static unsigned fgFrame = 0;
         ++fgFrame;
+        static const bool srNoUi = [] { wchar_t value[256] = {}; const DWORD size = GetEnvironmentVariableW(
+            L"OPTISCALER_DEMO_SR_TEST", value, 256); return size != 0 && size < 256 && wcsstr(value, L"ui=0") != nullptr; }();
+        if (fgFrame == 2 && srNoUi)
+            m_ui.ShowUI = false;
         static const std::wstring menuCursor = MenuTestValue(L"cursor=");
         if (fgFrame == 2 && !menuCursor.empty())
             glfwSetInputMode(GetDeviceManager()->GetWindow(), GLFW_CURSOR,
                              menuCursor == L"disabled" ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_HIDDEN);
+        // E1.14f1: aaoff@N switches the program's own upscaler off at frame N.
+        static const float srAaOff = fgValue(fgTest, L"aaoff@");
+        if (srAaOff >= 1.f && fgFrame == static_cast<unsigned>(srAaOff))
+        {
+            m_ui.AntiAliasingMode = UIData::AntiAliasingMode::NONE;
+            printf("sr_aaoff frame=%u\n", fgFrame);
+            fflush(stdout);
+        }
         // dlss=N: DLSS is switched on at frame N (an add-on menu already open when the first DLSS call arrives).
         static const int menuDlssAt = _wtoi(MenuTestValue(L"dlss=").c_str());
         if (menuDlssAt > 0 && static_cast<int>(fgFrame) == menuDlssAt)
             m_ui.AntiAliasingMode = UIData::AntiAliasingMode::DLSS;
-        if (m_ui.DiagnosticCameraMotion && (fgHold < 2.f || fgFrame % static_cast<unsigned>(fgHold) == 0))
+        // E1.14f1, stops=A/B/C: the moving scene is held at those scene frames (same picture in every run), and the camera
+        // steps once per scene frame instead of once per call, so loading time does not move it.
+        unsigned srSteps = 1;
+#if USE_DX11
+        if (fgTest.find(L"stops=") != std::wstring::npos)
+        {
+            static uint64_t stepped = 0;
+            srSteps = static_cast<unsigned>(m_DiagnosticObjectFrame - stepped);
+            stepped = m_DiagnosticObjectFrame;
+        }
+#endif
+        if (m_ui.DiagnosticCameraMotion && srSteps != 0 && (fgHold < 2.f || fgFrame % static_cast<unsigned>(fgHold) == 0))
         {
             const float3 direction = m_Camera.GetDir();
             const float3 up = m_Camera.GetUp();
             const float3 position = m_Camera.GetPosition() +
-                (fgStrafe != 0.f ? normalize(cross(direction, up)) * fgStrafe : float3(0.01f, 0.f, 0.f));
+                (fgStrafe != 0.f ? normalize(cross(direction, up)) * fgStrafe : float3(0.01f, 0.f, 0.f)) * float(srSteps);
             m_Camera.LookAt(position, position + direction, up);
         }
         if(m_ToneMappingPass)
@@ -1623,9 +1691,27 @@ public:
 #endif
         m_CommandList->open();
 #if USE_DX11
-        if (m_ui.DiagnosticObjects)
+        // E1.14f1, stops=A/B/C: 300 rendered frames without advancing after scene frame A, B, C.
+        static const std::wstring srStops = [] {
+            wchar_t value[256] = {};
+            const DWORD size = GetEnvironmentVariableW(L"OPTISCALER_DEMO_FG_TEST", value, 256);
+            const std::wstring text = size != 0 && size < 256 ? L"," + std::wstring(value) + L"," : std::wstring();
+            const size_t at = text.find(L",stops=");
+            return at == std::wstring::npos ? std::wstring()
+                                            : L"/" + text.substr(at + 7, text.find(L',', at + 1) - at - 7) + L"/";
+        }();
+        static unsigned srHeld = 0;
+        if (srHeld > 0)
+            --srHeld;
+        else if (m_ui.DiagnosticObjects)
         {
             const uint64_t objectFrame = m_DiagnosticObjectFrame++;
+            if (srStops.find(L"/" + std::to_wstring(objectFrame + 1) + L"/") != std::wstring::npos)
+            {
+                srHeld = 300;
+                printf("sr_hold frame=%llu\n", static_cast<unsigned long long>(objectFrame + 1));
+                fflush(stdout);
+            }
             const float t = static_cast<float>(objectFrame) / 60.f;
             if (objectFrame % 90 == 0)
             {
@@ -2492,7 +2578,10 @@ public:
             temporal_diagnostics::verify_combined_diagnostics(GetDevice(), finalTonemappedColor, framebufferTexture);
         // Synthetic game-like HUD: copies the HUD-less backbuffer, draws the HUD and its opacity mask, then verifies them.
         // Runs after the consumer-binding checks above because those inspect the last bound blit state.
-        if (m_ui.DiagnosticHud && temporal_diagnostics::enabled(GetDevice()))
+        // E1.14f1: OPTISCALER_DEMO_SR_TEST hud=lines draws the HUD (with thin lines and digits) without the diagnostics.
+        static const bool srHud = [] { wchar_t value[256] = {}; const DWORD size = GetEnvironmentVariableW(
+            L"OPTISCALER_DEMO_SR_TEST", value, 256); return size != 0 && size < 256 && wcsstr(value, L"hud=lines") != nullptr; }();
+        if (m_ui.DiagnosticHud && (temporal_diagnostics::enabled(GetDevice()) || srHud))
             temporal_diagnostics::draw_diagnostic_hud(GetDevice(), m_CommandList, m_CommonPasses.get(), framebuffer, windowViewport);
 #endif
         m_ToneMappingPass->SaveCurrentState(m_CommandList);

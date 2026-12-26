@@ -222,7 +222,12 @@ param(
     # E1.14e1b: opt-in cases of OptiScaler's own menu in the add-on (Harness.Menu.ps1, runs and exits). Needs the window on
     # screen; posts keys to it, types nothing into the user's session.
     [switch]$AddonMenuOnly,
-    [string]$AddonMenuCase = ''
+    [string]$AddonMenuCase = '',
+
+    # E1.14f1: opt-in cases of NativeSR (Harness.NativeSR.ps1, runs and exits). Needs the window on screen and uses the real
+    # mouse in the click cases.
+    [switch]$AddonNativeSROnly,
+    [string]$AddonNativeSRCase = ''
 )
 
 # E1.12: mechanical extraction. The body of V2 now lives in dot-sourced parts under .\harness\ (run in THIS script scope, so
@@ -248,6 +253,10 @@ if ($AddonFrameGenOnly) {   # E1.14b2: self-contained cases; nothing below appli
 if ($AddonMenuOnly) {   # E1.14e1b: self-contained cases; nothing below applies to them
     . (Join-Path $HarnessParts 'Harness.Menu.ps1')
     exit $script:MenuExitCode
+}
+if ($AddonNativeSROnly) {   # E1.14f1: self-contained cases; nothing below applies to them
+    . (Join-Path $HarnessParts 'Harness.NativeSR.ps1')
+    exit $script:NativeSRExitCode
 }
 if ($RenderDocCaptureOnly) { exit $script:RenderDocExitCode }   # E1.12: the part cannot exit the entry script itself
 $harnessExitCode = 0

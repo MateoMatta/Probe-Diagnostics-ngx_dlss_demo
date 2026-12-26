@@ -13,7 +13,10 @@
 #include <assert.h>
 
 #include <string>
+#include <atomic>
+#include <functional>
 #include <thread>
+#include <d3d11_4.h>
 #include <algorithm>
 #include <locale>
 #include <codecvt>
@@ -33,6 +36,88 @@
 using nvrhi::RefCountPtr;
 
 using namespace donut::app;
+
+// E1.14f1, opt-in OPTISCALER_DEMO_SR_TEST (semicolon separated, off by default): a game that renders at a fixed size whatever
+// its window is. bb=WxH (back buffer), style=borderless (window covers the monitor), create_fs (swapchain created in
+// exclusive fullscreen at bb), ui=0 (DemoMain: no demo UI). The game's own view of its window is printed as sr_state lines.
+static std::wstring SrTestSetting()
+{
+    wchar_t value[256] = {};
+    const DWORD size = GetEnvironmentVariableW(L"OPTISCALER_DEMO_SR_TEST", value, 256);
+    return size != 0 && size < 256 ? L";" + std::wstring(value) + L";" : std::wstring();
+}
+
+// bbcycle=N (OPTISCALER_DEMO_FG_TEST): the game picks another resolution every N presented frames, 100 times.
+static int s_srSizeStep = -1;
+// modeA@N / modeB@N: the size the swapchain took after ResizeBuffers(0,0); the game follows it.
+static int s_srTakenWidth = 0, s_srTakenHeight = 0;
+static std::atomic<bool> s_srInPresent { false }; // mt: the other thread touches the context only meanwhile
+// wmresize: the game resizes its buffers with size 0 inside its own WM_SIZE, synchronously.
+static std::function<void()> s_srOnSize;
+static WNDPROC s_srPrevious = nullptr;
+static IDXGISwapChain* s_srReleasing = nullptr; // release@N: the game's pointer while Release runs
+static LRESULT CALLBACK SrSizeProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    static bool inside = false;
+    if (message == WM_SIZE && wparam != SIZE_MINIMIZED && s_srOnSize && !inside)
+    {
+        inside = true;
+        s_srOnSize();
+        inside = false;
+    }
+    return CallWindowProcW(s_srPrevious, window, message, wparam, lparam);
+}
+
+bool SrTestSize(int& width, int& height)
+{
+    static constexpr int sizes[][2] = { { 960, 540 }, { 1600, 900 }, { 1024, 768 }, { 800, 600 }, { 1366, 768 }, { 1280, 720 } };
+    if (s_srSizeStep >= 0)
+    {
+        width = sizes[s_srSizeStep % 6][0];
+        height = sizes[s_srSizeStep % 6][1];
+        return true;
+    }
+    if (s_srTakenWidth != 0)
+    {
+        width = s_srTakenWidth;
+        height = s_srTakenHeight;
+        return true;
+    }
+    static const std::wstring setting = SrTestSetting();
+    const size_t at = setting.find(L";bb=");
+    int w = 0, h = 0;
+    if (at == std::wstring::npos || swscanf_s(setting.c_str() + at + 4, L"%dx%d", &w, &h) != 2)
+        return false;
+    width = w;
+    height = h;
+    return true;
+}
+
+static void SrTestState(IDXGISwapChain* swapchain, HWND window, unsigned frame)
+{
+    static std::string last;
+    DXGI_SWAP_CHAIN_DESC desc = {};
+    BOOL fullscreen = FALSE;
+    RECT client = {}, rect = {};
+    swapchain->GetDesc(&desc);
+    swapchain->GetFullscreenState(&fullscreen, nullptr);
+    GetClientRect(window, &client);
+    GetWindowRect(window, &rect);
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode);
+    char text[256];
+    sprintf_s(text, "windowed=%d fullscreen=%d desc=%ux%u client=%ldx%ld window=%ld,%ld,%ld,%ld style=0x%08lX exstyle=0x%08lX mode=%lux%lu",
+              desc.Windowed, fullscreen, desc.BufferDesc.Width, desc.BufferDesc.Height, client.right, client.bottom, rect.left,
+              rect.top, rect.right, rect.bottom, static_cast<unsigned long>(GetWindowLongW(window, GWL_STYLE)),
+              static_cast<unsigned long>(GetWindowLongW(window, GWL_EXSTYLE)), mode.dmPelsWidth, mode.dmPelsHeight);
+    if (last != text)
+    {
+        last = text;
+        printf("sr_state frame=%u %s\n", frame, text);
+        fflush(stdout);
+    }
+}
 
 // E1.14b2, opt-in OPTISCALER_DEMO_FG_TEST: comma separated actions, off by default. device_before creates a second D3D11 device
 // between the application's device and its swapchain; <action>@<frame> acts on that presented frame: resize, restoresize,
@@ -385,7 +470,8 @@ void DeviceManager_DX11::BeginFrame()
 			m_DeviceParams.backBufferWidth = newSwapChainDesc.BufferDesc.Width;
 			m_DeviceParams.backBufferHeight = newSwapChainDesc.BufferDesc.Height;
 
-			if (newSwapChainDesc.Windowed)
+			int srWidth = 0, srHeight = 0;
+			if (newSwapChainDesc.Windowed && !SrTestSize(srWidth, srHeight))
 				glfwSetWindowMonitor(m_Window, nullptr, 50, 50, newSwapChainDesc.BufferDesc.Width, newSwapChainDesc.BufferDesc.Height, 0);
 
 			ResizeSwapChain();
@@ -471,6 +557,25 @@ bool DeviceManager_DX11::CreateDeviceAndSwapChain()
     GetClientRect(m_hWnd, &clientRect);
     UINT width = clientRect.right - clientRect.left;
     UINT height = clientRect.bottom - clientRect.top;
+    const std::wstring srTest = SrTestSetting();
+    if (srTest.find(L";style=borderless;") != std::wstring::npos)
+    {
+        MONITORINFO monitor = { sizeof(monitor) };
+        GetMonitorInfoW(MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTONEAREST), &monitor);
+        SetWindowLongPtrW(m_hWnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(m_hWnd, HWND_TOP, monitor.rcMonitor.left, monitor.rcMonitor.top,
+                     monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top,
+                     SWP_FRAMECHANGED);
+        GetClientRect(m_hWnd, &clientRect);
+        width = clientRect.right;
+        height = clientRect.bottom;
+    }
+    int srWidth = 0, srHeight = 0;
+    if (SrTestSize(srWidth, srHeight))
+    {
+        width = srWidth;
+        height = srHeight;
+    }
 
     ZeroMemory(&m_SwapChainDesc, sizeof(m_SwapChainDesc));
     m_SwapChainDesc.BufferCount = m_DeviceParams.swapChainBufferCount;
@@ -485,6 +590,22 @@ bool DeviceManager_DX11::CreateDeviceAndSwapChain()
     m_SwapChainDesc.Windowed = !m_DeviceParams.startFullscreen;
     m_SwapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     m_SwapChainDesc.Flags = m_DeviceParams.allowModeSwitch ? DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH : 0;
+    if (srTest.find(L";create_fs;") != std::wstring::npos)
+    {
+        m_SwapChainDesc.Windowed = FALSE;
+        m_SwapChainDesc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+    }
+
+    // swap=blt (a classic blt model swapchain), buffers=N, format=bgra | srgb (srgb needs swap=blt).
+    if (srTest.find(L";swap=blt;") != std::wstring::npos)
+        m_SwapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    if (const size_t at = srTest.find(L";buffers="); at != std::wstring::npos)
+    {
+        m_DeviceParams.swapChainBufferCount = static_cast<uint32_t>(_wtoi(srTest.c_str() + at + 9));
+        m_SwapChainDesc.BufferCount = m_DeviceParams.swapChainBufferCount;
+    }
+    if (srTest.find(L";format=bgra;") != std::wstring::npos)
+        m_DeviceParams.swapChainFormat = nvrhi::Format::SBGRA8_UNORM;
 
     // Special processing for sRGB swap chain formats.
     // DXGI will not create a swap chain with an sRGB format, but its contents will be interpreted as sRGB.
@@ -501,6 +622,9 @@ bool DeviceManager_DX11::CreateDeviceAndSwapChain()
         m_SwapChainDesc.BufferDesc.Format = nvrhi::d3d11::GetFormatMapping(m_DeviceParams.swapChainFormat).srvFormat;
         break;
     }
+
+    if (srTest.find(L";format=srgb;") != std::wstring::npos)
+        m_SwapChainDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 
     UINT createFlags = 0;
     if (m_DeviceParams.enableDebugRuntime)
@@ -586,6 +710,7 @@ bool DeviceManager_DX11::CreateDeviceAndSwapChain()
 
 void DeviceManager_DX11::DestroyDeviceAndSwapChain()
 {
+    s_srOnSize = nullptr; // wmresize: no handler while the game tears down
     m_rhiBackBuffer = nullptr;
     m_NvrhiDevice = nullptr;
 
@@ -667,16 +792,123 @@ void DeviceManager_DX11::ResizeSwapChain()
 
 void DeviceManager_DX11::Present()
 {
+    // load=N (OPTISCALER_DEMO_FG_TEST): N copies of the back buffer before every present, GPU work that grows with the
+    // game's resolution, for measurements with the GPU as the limit.
+    static const int load = [] {
+        const std::wstring text = FgTestSetting();
+        const size_t at = text.find(L",load=");
+        return at == std::wstring::npos ? 0 : _wtoi(text.c_str() + at + 6);
+    }();
+    if (load > 0 && m_D3D11BackBuffer)
+    {
+        static nvrhi::RefCountPtr<ID3D11Texture2D> scratch;
+        static D3D11_TEXTURE2D_DESC held = {};
+        D3D11_TEXTURE2D_DESC desc = {};
+        m_D3D11BackBuffer->GetDesc(&desc);
+        if (!scratch || desc.Width != held.Width || desc.Height != held.Height)
+        {
+            held = desc;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            scratch = nullptr;
+            m_Device->CreateTexture2D(&desc, nullptr, &scratch);
+        }
+        for (int i = 0; scratch && i < load; ++i)
+        {
+            m_ImmediateContext->CopyResource(scratch.Get(), m_D3D11BackBuffer.Get());
+            m_ImmediateContext->CopyResource(m_D3D11BackBuffer.Get(), scratch.Get());
+        }
+    }
+    static const bool mt = SrTestSetting().find(L";mt;") != std::wstring::npos;
+    if (mt)
+    {
+        static bool started = false;
+        if (!started)
+        {
+            started = true;
+            nvrhi::RefCountPtr<ID3D11Multithread> protect;
+            if (SUCCEEDED(m_ImmediateContext->QueryInterface(IID_PPV_ARGS(&protect))))
+                protect->SetMultithreadProtected(TRUE);
+            ID3D11DeviceContext* context = m_ImmediateContext.Get();
+            std::thread([context] {
+                for (;;)
+                {
+                    if (!s_srInPresent)
+                    {
+                        Sleep(0);
+                        continue;
+                    }
+                    ID3D11ShaderResourceView* none = nullptr;
+                    context->CSSetShaderResources(0, 1, &none);
+                }
+            }).detach();
+            printf("sr_mt protected=1\n");
+            fflush(stdout);
+        }
+        s_srInPresent = true;
+    }
+    static const bool wmResize = FgTestSetting().find(L",wmresize,") != std::wstring::npos;
+    if (wmResize && !s_srPrevious)
+    {
+        s_srOnSize = [this] {
+            IDXGISwapChain* chain = s_srReleasing ? s_srReleasing : m_SwapChain.Get();
+            if (!chain)
+                return;
+            DXGI_SWAP_CHAIN_DESC now = {};
+            if (s_srReleasing)
+            {
+                // What a handler with a pointer that is not yet null does.
+                chain->AddRef();
+                const HRESULT result = chain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, m_SwapChainDesc.Flags);
+                chain->Release();
+                printf("sr_wmsize_releasing result=0x%08lX\n", result);
+                fflush(stdout);
+                return;
+            }
+            BackBufferResizing();
+            ReleaseRenderTarget();
+            m_ImmediateContext->ClearState();
+            m_ImmediateContext->Flush();
+            const HRESULT result = chain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, m_SwapChainDesc.Flags);
+            chain->GetDesc(&now);
+            s_srTakenWidth = static_cast<int>(now.BufferDesc.Width);
+            s_srTakenHeight = static_cast<int>(now.BufferDesc.Height);
+            m_DeviceParams.backBufferWidth = now.BufferDesc.Width;
+            m_DeviceParams.backBufferHeight = now.BufferDesc.Height;
+            printf("sr_wmsize size=%dx%d result=0x%08lX\n", s_srTakenWidth, s_srTakenHeight, result);
+            fflush(stdout);
+            if (CreateRenderTarget())
+                BackBufferResized();
+        };
+        s_srPrevious = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(m_hWnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&SrSizeProc)));
+    }
     m_SwapChain->Present(m_DeviceParams.vsyncEnabled ? 1 : 0, 0);
+    s_srInPresent = false;
+
+    static const bool srState = !SrTestSetting().empty();
+    static unsigned frame = 0;
+    ++frame;
+    if (srState)
+        SrTestState(m_SwapChain.Get(), m_hWnd, frame);
 
     static const std::wstring setting = FgTestSetting();
     if (setting.empty())
         return;
-    static unsigned frame = 0;
-    ++frame;
     const auto due = [&](const wchar_t* action)
     { return setting.find(L"," + std::wstring(action) + L"@" + std::to_wstring(frame) + L",") != std::wstring::npos; };
     static int originalWidth = 0, originalHeight = 0;
+    static const unsigned cycle = [] {
+        const size_t at = setting.find(L",bbcycle=");
+        return at == std::wstring::npos ? 0u : static_cast<unsigned>(_wtoi(setting.c_str() + at + 9));
+    }();
+    if (cycle != 0 && frame % cycle == 0 && s_srSizeStep < 99)
+    {
+        ++s_srSizeStep;
+        int width = 0, height = 0;
+        SrTestSize(width, height);
+        printf("sr_cycle n=%d frame=%u size=%dx%d\n", s_srSizeStep + 1, frame, width, height);
+        fflush(stdout);
+    }
     if (due(L"resize"))
     {
         glfwGetWindowSize(m_Window, &originalWidth, &originalHeight);
@@ -706,6 +938,335 @@ void DeviceManager_DX11::Present()
         FgTestLog("exit", 0);
         fflush(stdout);
         ExitProcess(0);
+    }
+    if (due(L"modefs")) // the classic sequence of a game that picks a lower mode for exclusive fullscreen
+    {
+        DXGI_MODE_DESC mode = m_SwapChainDesc.BufferDesc;
+        int width = static_cast<int>(mode.Width), height = static_cast<int>(mode.Height);
+        SrTestSize(width, height);
+        mode.Width = width;
+        mode.Height = height;
+        mode.RefreshRate = {};
+        FgTestLog("resizetarget", m_SwapChain->ResizeTarget(&mode));
+        if (srState)
+            SrTestState(m_SwapChain.Get(), m_hWnd, frame); // the window as it is just before going fullscreen
+        FgTestLog("fullscreen", m_SwapChain->SetFullscreenState(TRUE, nullptr));
+    }
+    // poll: another thread asks for the cursor and the window without pause.
+    static bool polling = false;
+    if (!polling && setting.find(L",poll,") != std::wstring::npos)
+    {
+        polling = true;
+        const HWND window = m_hWnd;
+        std::thread([window] {
+            for (;;)
+            {
+                POINT at;
+                RECT area;
+                GetCursorPos(&at);
+                GetClientRect(window, &area);
+                GetWindowRect(window, &area);
+                GetClipCursor(&area);
+                ScreenToClient(window, &at);
+            }
+        }).detach();
+    }
+    // fscycle=N: fullscreen on / off every N frames, 400 changes.
+    static const unsigned fsCycle = [] {
+        const size_t at = setting.find(L",fscycle=");
+        return at == std::wstring::npos ? 0u : static_cast<unsigned>(_wtoi(setting.c_str() + at + 9));
+    }();
+    static unsigned fsChanges = 0;
+    if (fsCycle != 0 && frame % fsCycle == 0 && fsChanges < 400)
+    {
+        m_SwapChain->SetFullscreenState(fsChanges % 2 == 0, nullptr);
+        if (++fsChanges % 50 == 0)
+        {
+            printf("sr_fscycle changes=%u\n", fsChanges);
+            fflush(stdout);
+        }
+    }
+    // The two usual orders of a mode change followed by ResizeBuffers(0,0).
+    const bool modeA = due(L"modeA"), modeB = due(L"modeB");
+    if (modeA || modeB)
+    {
+        DXGI_MODE_DESC mode = m_SwapChainDesc.BufferDesc;
+        mode.Width = 960;
+        mode.Height = 540;
+        mode.RefreshRate = {};
+        if (modeA)
+        {
+            FgTestLog("fullscreen", m_SwapChain->SetFullscreenState(TRUE, nullptr));
+            FgTestLog("resizetarget", m_SwapChain->ResizeTarget(&mode));
+        }
+        else
+        {
+            FgTestLog("resizetarget", m_SwapChain->ResizeTarget(&mode));
+            FgTestLog("fullscreen", m_SwapChain->SetFullscreenState(TRUE, nullptr));
+        }
+        BackBufferResizing();
+        ReleaseRenderTarget();
+        m_ImmediateContext->ClearState();
+        m_ImmediateContext->Flush();
+        FgTestLog("resizebuffers0", m_SwapChain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, m_SwapChainDesc.Flags));
+        DXGI_SWAP_CHAIN_DESC now = {};
+        m_SwapChain->GetDesc(&now);
+        s_srTakenWidth = static_cast<int>(now.BufferDesc.Width);
+        s_srTakenHeight = static_cast<int>(now.BufferDesc.Height);
+        m_DeviceParams.backBufferWidth = now.BufferDesc.Width;
+        m_DeviceParams.backBufferHeight = now.BufferDesc.Height;
+        printf("sr_taken size=%dx%d\n", s_srTakenWidth, s_srTakenHeight);
+        fflush(stdout);
+        if (CreateRenderTarget())
+            BackBufferResized();
+    }
+    // A new swapchain of the game's window on the game's device, as recreate does it.
+    const auto createAgain = [this](const char* action) {
+        nvrhi::RefCountPtr<IDXGIFactory1> factory;
+        HRESULT result = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+        DXGI_SWAP_CHAIN_DESC desc = m_SwapChainDesc;
+        desc.BufferDesc.Width = m_DeviceParams.backBufferWidth;
+        desc.BufferDesc.Height = m_DeviceParams.backBufferHeight;
+        if (SUCCEEDED(result))
+            result = factory->CreateSwapChain(m_Device, &desc, &m_SwapChain);
+        FgTestLog(action, result);
+        if (SUCCEEDED(result) && CreateRenderTarget())
+            BackBufferResized();
+    };
+    const auto releaseTargets = [this] {
+        BackBufferResizing();
+        ReleaseRenderTarget();
+        m_ImmediateContext->ClearState();
+        m_ImmediateContext->Flush();
+    };
+    const auto pumpFor = [](DWORD milliseconds) {
+        const DWORD end = GetTickCount() + milliseconds;
+        MSG message;
+        do
+        {
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+                DispatchMessageW(&message);
+            Sleep(5);
+        } while (static_cast<int>(end - GetTickCount()) > 0);
+    };
+    // release_thread@N: another thread releases the swapchain while the window's thread waits for it.
+    if (due(L"release_thread"))
+    {
+        releaseTargets();
+        IDXGISwapChain* raw = m_SwapChain.Detach();
+        const HANDLE thread = CreateThread(nullptr, 0, [](void* chain) -> DWORD {
+            return static_cast<IDXGISwapChain*>(chain)->Release();
+        }, raw, 0, nullptr);
+        const DWORD start = GetTickCount();
+        const DWORD waited = WaitForSingleObject(thread, 8000);
+        const DWORD ms = GetTickCount() - start;
+        DWORD left = 0xFFFFFFFF;
+        GetExitCodeThread(thread, &left);
+        printf("sr_release_thread result=%s ms=%lu references_left=%ld\n", waited == WAIT_OBJECT_0 ? "ok" : "deadlock", ms,
+               waited == WAIT_OBJECT_0 ? static_cast<long>(left) : -1L);
+        fflush(stdout);
+        while (WaitForSingleObject(thread, 0) != WAIT_OBJECT_0)
+            pumpFor(50);
+        CloseHandle(thread);
+        createAgain("release_thread_recreate");
+    }
+    // other_window@N: something subclasses the window above whoever was there, the game leaves fullscreen, and a second
+    // window of its own goes fullscreen; the first window's messages must still reach the game's procedure.
+    static WNDPROC bottomPrevious = nullptr, topPrevious = nullptr;
+    static unsigned reached = 0;
+    if (!bottomPrevious && setting.find(L",other_window@") != std::wstring::npos)
+        bottomPrevious = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(m_hWnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(
+            static_cast<WNDPROC>([](HWND window, UINT message, WPARAM wparam, LPARAM lparam) -> LRESULT {
+                if (message == WM_APP + 7)
+                    ++reached;
+                return CallWindowProcW(bottomPrevious, window, message, wparam, lparam);
+            }))));
+    if (due(L"other_window"))
+    {
+        topPrevious = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(m_hWnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(
+            static_cast<WNDPROC>([](HWND window, UINT message, WPARAM wparam, LPARAM lparam) -> LRESULT {
+                return CallWindowProcW(topPrevious, window, message, wparam, lparam);
+            }))));
+        m_SwapChain->SetFullscreenState(FALSE, nullptr);
+        releaseTargets();
+        m_SwapChain = nullptr;
+        const HWND other = CreateWindowExW(0, L"STATIC", L"OptiScaler diagnostic second window",
+                                           WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 800, 600, nullptr, nullptr,
+                                           GetModuleHandleW(nullptr), nullptr);
+        {
+            nvrhi::RefCountPtr<IDXGIFactory1> factory;
+            nvrhi::RefCountPtr<IDXGISwapChain> chain;
+            DXGI_SWAP_CHAIN_DESC desc = m_SwapChainDesc;
+            desc.OutputWindow = other;
+            desc.Windowed = TRUE;
+            HRESULT result = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+            if (SUCCEEDED(result))
+                result = factory->CreateSwapChain(m_Device, &desc, &chain);
+            if (SUCCEEDED(result))
+                result = chain->SetFullscreenState(TRUE, nullptr);
+            FgTestLog("other_window", result);
+            pumpFor(300);
+            const unsigned before = reached;
+            SendMessageW(m_hWnd, WM_APP + 7, 0, 0);
+            printf("sr_first_window reached=%u\n", reached - before);
+            fflush(stdout);
+            if (chain)
+                chain->SetFullscreenState(FALSE, nullptr);
+        }
+        m_ImmediateContext->ClearState();
+        m_ImmediateContext->Flush();
+        DestroyWindow(other);
+        createAgain("other_window_recreate");
+    }
+    // redevice@N: a new device with its own swapchain on the game's window shows one colour for a while.
+    if (due(L"redevice"))
+    {
+        releaseTargets();
+        m_SwapChain = nullptr;
+        {
+            nvrhi::RefCountPtr<ID3D11Device> device;
+            nvrhi::RefCountPtr<ID3D11DeviceContext> context;
+            nvrhi::RefCountPtr<IDXGISwapChain> chain;
+            DXGI_SWAP_CHAIN_DESC desc = m_SwapChainDesc;
+            desc.BufferDesc.Width = m_DeviceParams.backBufferWidth;
+            desc.BufferDesc.Height = m_DeviceParams.backBufferHeight;
+            HRESULT result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                                           D3D11_SDK_VERSION, &desc, &chain, &device, nullptr, &context);
+            FgTestLog("redevice", result);
+            for (int i = 0; SUCCEEDED(result) && i < 300; ++i)
+            {
+                nvrhi::RefCountPtr<ID3D11Texture2D> back;
+                nvrhi::RefCountPtr<ID3D11RenderTargetView> target;
+                if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&back))) ||
+                    FAILED(device->CreateRenderTargetView(back.Get(), nullptr, &target)))
+                    break;
+                const float colour[4] = { 0.1f, 0.6f, 0.2f, 1.0f };
+                context->ClearRenderTargetView(target.Get(), colour);
+                chain->Present(0, 0);
+                if (i == 100)
+                {
+                    printf("sr_redevice showing=1\n");
+                    fflush(stdout);
+                }
+                pumpFor(10);
+            }
+            if (context)
+            {
+                context->ClearState();
+                context->Flush();
+            }
+        }
+        createAgain("redevice_back");
+    }
+    // movewin@N: the game moves and resizes its own window. retarget@N: ResizeTarget only.
+    if (due(L"movewin"))
+        FgTestLog("movewin", SetWindowPos(m_hWnd, nullptr, 100, 100, 800, 600, SWP_NOZORDER) ? 0 : -1);
+    if (due(L"retarget"))
+    {
+        DXGI_MODE_DESC mode = m_SwapChainDesc.BufferDesc;
+        mode.Width = 960;
+        mode.Height = 540;
+        mode.RefreshRate = {};
+        FgTestLog("retarget", m_SwapChain->ResizeTarget(&mode));
+    }
+    // waitflag@N: ResizeBuffers adds the latency waitable flag, which a swapchain cannot gain.
+    if (due(L"waitflag"))
+    {
+        releaseTargets();
+        FgTestLog("waitflag", m_SwapChain->ResizeBuffers(0, m_DeviceParams.backBufferWidth, m_DeviceParams.backBufferHeight,
+                                                          DXGI_FORMAT_UNKNOWN,
+                                                          m_SwapChainDesc.Flags ^ DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT));
+        if (CreateRenderTarget())
+            BackBufferResized();
+    }
+    // release@N: Release() with the pointer still set while it runs.
+    if (due(L"release"))
+    {
+        releaseTargets();
+        s_srReleasing = m_SwapChain.Detach();
+        printf("sr_release left=%lu\n", s_srReleasing->Release());
+        fflush(stdout);
+        s_srReleasing = nullptr;
+        pumpFor(500);
+        createAgain("release_recreate");
+    }
+    // msaa4@N: the old swapchain goes, a multisampled one comes on the window. overlap@N: the new one is created before the
+    // old one is released. Each shows one colour for a while.
+    const bool multisampled = due(L"msaa4"), overlap = due(L"overlap");
+    if (multisampled || overlap)
+    {
+        releaseTargets();
+        nvrhi::RefCountPtr<IDXGISwapChain> old = m_SwapChain;
+        m_SwapChain = nullptr;
+        if (multisampled)
+            old = nullptr;
+        m_ImmediateContext->Flush();
+        {
+            nvrhi::RefCountPtr<IDXGIFactory1> factory;
+            nvrhi::RefCountPtr<IDXGISwapChain> chain;
+            DXGI_SWAP_CHAIN_DESC desc = m_SwapChainDesc;
+            desc.BufferDesc.Width = m_DeviceParams.backBufferWidth;
+            desc.BufferDesc.Height = m_DeviceParams.backBufferHeight;
+            desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            desc.BufferCount = 1;
+            desc.Flags = 0;
+            desc.SampleDesc.Count = multisampled ? 4 : 1;
+            HRESULT result = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+            if (SUCCEEDED(result))
+                result = factory->CreateSwapChain(m_Device, &desc, &chain);
+            FgTestLog(multisampled ? "msaa4" : "overlap", result);
+            old = nullptr;
+            m_ImmediateContext->Flush();
+            for (int i = 0; SUCCEEDED(result) && i < 250; ++i)
+            {
+                nvrhi::RefCountPtr<ID3D11Texture2D> back;
+                nvrhi::RefCountPtr<ID3D11RenderTargetView> target;
+                if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&back))) ||
+                    FAILED(m_Device->CreateRenderTargetView(back, nullptr, &target)))
+                    break;
+                const float colour[4] = { 0.1f, 0.6f, 0.2f, 1.0f };
+                m_ImmediateContext->ClearRenderTargetView(target, colour);
+                const HRESULT presented = chain->Present(0, 0);
+                if (i == 60)
+                {
+                    printf("sr_other showing=1 present=0x%08lX\n", presented);
+                    fflush(stdout);
+                }
+                pumpFor(10);
+            }
+            m_ImmediateContext->Flush(); // nothing of it is bound; ClearState would desync the renderer's state cache
+        }
+        createAgain("other_back");
+    }
+    // minfull@N: fullscreen entered while minimised, then left.
+    if (due(L"minfull"))
+    {
+        RECT before = {}, after = {};
+        GetWindowRect(m_hWnd, &before);
+        ShowWindow(m_hWnd, SW_MINIMIZE);
+        pumpFor(300);
+        FgTestLog("fullscreen", m_SwapChain->SetFullscreenState(TRUE, nullptr));
+        pumpFor(300);
+        ShowWindow(m_hWnd, SW_RESTORE); // the player comes back to the game while it is "fullscreen"
+        pumpFor(300);
+        FgTestLog("windowed", m_SwapChain->SetFullscreenState(FALSE, nullptr));
+        pumpFor(300);
+        GetWindowRect(m_hWnd, &after);
+        printf("sr_minfull iconic=%d before=%ld,%ld,%ld,%ld after=%ld,%ld,%ld,%ld\n", IsIconic(m_hWnd) ? 1 : 0, before.left, before.top, before.right, before.bottom,
+               after.left, after.top, after.right, after.bottom);
+        fflush(stdout);
+    }
+    // badhandle@N: a deliberate mistake, to see that Application Verifier watches the run.
+    if (due(L"badhandle"))
+        FgTestLog("badhandle", CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0x12344))) ? 0 : -1);
+    // assoc0@N: the game gives DXGI its Alt+Enter back after creating the swapchain.
+    if (due(L"assoc0"))
+    {
+        nvrhi::RefCountPtr<IDXGIFactory> factory;
+        HRESULT result = m_SwapChain->GetParent(IID_PPV_ARGS(&factory));
+        if (SUCCEEDED(result))
+            result = factory->MakeWindowAssociation(m_hWnd, 0);
+        FgTestLog("assoc0", result);
     }
     if (due(L"fullscreen"))
         FgTestLog("fullscreen", m_SwapChain->SetFullscreenState(TRUE, nullptr));

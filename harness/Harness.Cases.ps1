@@ -41,7 +41,7 @@ foreach ($sel in $caseData.Selectors) {
     }
 }
 
-if ($Replay -and -not $AddonFrameGenOnly -and -not $AddonMenuOnly) {
+if ($Replay -and -not $AddonFrameGenOnly -and -not $AddonMenuOnly -and -not $AddonNativeSROnly) {
     # E1.2 replay: only cases that have a saved folder are analysed; the selector switches pick the case definitions.
     $replayCases = @($cases | Where-Object { Test-Path -LiteralPath (Join-Path $ReplayDir $_.Name) -PathType Container })
     if (-not $replayCases.Count) { throw "ReplayDir $ReplayDir has no case folder for the selected case(s): $(@($cases | ForEach-Object { $_.Name }) -join ', ')" }

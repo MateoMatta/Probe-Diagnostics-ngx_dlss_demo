@@ -325,6 +325,67 @@ void draw_diagnostic_hud(nvrhi::IDevice* device, nvrhi::ICommandList* commandLis
                   hud_pipeline(device, passes, hudState.opaquePso, framebuffer, false), hud.opaqueSet, kHudOpaqueBox);
     draw_hud_rect(commandList, passes, framebuffer, viewport,
                   hud_pipeline(device, passes, hudState.blendPso, framebuffer, true), hud.translucentSet, kHudTranslucentBox);
+    // E1.14f1, OPTISCALER_DEMO_SR_TEST hud=lines: one pixel lines and small digits, opaque (white) and 50 % (blue).
+    static const bool lines = [] { wchar_t value[256] = {}; const DWORD size = GetEnvironmentVariableW(
+        L"OPTISCALER_DEMO_SR_TEST", value, 256); return size != 0 && size < 256 && wcsstr(value, L"hud=lines") != nullptr; }();
+    if (lines)
+    {
+        // Sizes as fractions (one pixel of a 1280x720 picture), so the layout is the same at every resolution.
+        const float px = 1.f / 1280.f, py = 1.f / 720.f;
+        const auto draw = [&](float x, float y, float w, float h, bool translucent)
+        {
+            draw_hud_rect(commandList, passes, framebuffer, viewport,
+                          hud_pipeline(device, passes, translucent ? hudState.blendPso : hudState.opaquePso, framebuffer, translucent),
+                          translucent ? hud.translucentSet : hud.whiteSet,
+                          donut::math::box2(donut::math::float2(x, y), donut::math::float2(x + w, y + h)));
+        };
+        static const uint16_t digits[] = { 0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF };
+        for (int side = 0; side < 2; ++side)
+        {
+            const float left = side == 0 ? 0.05f : 0.40f;
+            for (int i = 0; i < 24; ++i)
+                draw(left + i * 6 * px, 0.70f, px, 0.05f, side == 1);
+            for (int i = 0; i < 3; ++i)
+                draw(left, 0.756f + i * 4 * py, 0.25f, py, side == 1);
+            for (int d = 0; d < 10; ++d)
+                for (int bit = 0; bit < 15; ++bit)
+                    if (digits[d] & (0x4000 >> bit))
+                        draw(left + (d * 8 + (bit % 3) * 2) * px, 0.64f + (bit / 3) * 2 * py, 2 * px, 2 * py, side == 1);
+        }
+        // Text and icons inside both rectangles, as a game's HUD has them: medium (4 px cells) and small (2 px cells)
+        // letters, two 7x7 icons and thin lines, all white.
+        const auto text = [&](float x, float y, int cell, const char* characters)
+        {
+            for (int n = 0; characters[n] != 0; ++n)
+            {
+                const char c = characters[n];
+                const uint16_t glyph = c >= '0' && c <= '9' ? digits[c - '0'] : c == 'H' ? 0x5BED : c == 'P' ? 0x7BE4
+                                       : c == 'A' ? 0x2BED : c == 'M' ? 0x5FED : c == 'O' ? 0x7B6F : 0;
+                for (int bit = 0; bit < 15; ++bit)
+                    if (glyph & (0x4000 >> bit))
+                        draw(x + (n * 4 + bit % 3) * cell * px, y + (bit / 3) * cell * py, cell * px, cell * py, false);
+            }
+        };
+        const auto icon = [&](float x, float y, const uint8_t (&rows)[7])
+        {
+            for (int row = 0; row < 7; ++row)
+                for (int column = 0; column < 7; ++column)
+                    if (rows[row] & (0x40 >> column))
+                        draw(x + column * 4 * px, y + row * 4 * py, 4 * px, 4 * py, false);
+        };
+        static const uint8_t heart[7] = { 0x36, 0x7F, 0x7F, 0x7F, 0x3E, 0x1C, 0x08 };
+        static const uint8_t shield[7] = { 0x7F, 0x41, 0x5D, 0x5D, 0x22, 0x14, 0x08 };
+        text(0.06f, 0.872f, 4, "HP 100");
+        text(0.17f, 0.892f, 2, "AMMO 24");
+        icon(0.31f, 0.880f, heart);
+        draw(0.06f, 0.930f, 0.27f, py, false);
+        text(0.42f, 0.800f, 4, "AMMO 24");
+        text(0.42f, 0.860f, 2, "HP 100");
+        icon(0.66f, 0.800f, shield);
+        for (int i = 0; i < 12; ++i)
+            draw(0.42f + i * 5 * px, 0.890f, px, 0.035f, false);
+        draw(0.42f, 0.932f, 0.26f, py, false);
+    }
     static const uint64_t lastSampledFrame = hud_last_sampled_frame();
     if (log.frame >= 30 && log.frame <= lastSampledFrame && log.frame % 30 == 0)
         verify_diagnostic_hud(device, backBuffer);
