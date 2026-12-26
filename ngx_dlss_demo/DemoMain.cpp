@@ -110,6 +110,7 @@ using namespace donut::render;
 #include "TemporalDiagnostics.h"
 #if USE_DX11
 #include "ReferenceImage.h"
+#include "SceneBench.h"
 #endif
 
 #if USE_VK
@@ -664,6 +665,8 @@ private:
     std::array<DiagnosticObject, 2>     m_DiagnosticObjects {};
     std::array<std::unique_ptr<DiagnosticObjectIdPass>, 2> m_DiagnosticObjectIdPasses {};
     uint64_t                            m_DiagnosticObjectFrame = 0;
+    // E1.14f scene bench: null unless OPTISCALER_DEMO_SCENE_BENCH is set.
+    std::unique_ptr<scene_bench::Bench> m_Bench;
     uint64_t                            m_DiagnosticResetFrame = 0;
     std::mt19937                        m_DiagnosticRandom { 0x5EEDu };
     float2                              m_DiagnosticRandomStart = float2(0.f);
@@ -788,6 +791,17 @@ public:
         m_CommandList = GetDevice()->createCommandList();
 
         m_Camera.SetMoveSpeed(3.0f);
+
+#if USE_DX11
+        m_Bench = scene_bench::Bench::FromEnvironment(GetDevice(), m_CommonPasses, m_ShaderFactory);
+        if (m_Bench)
+        {
+            // The bench drives the meshes and the camera itself.
+            m_ui.ShowUI = false;
+            m_ui.DiagnosticObjects = false;
+            m_ui.DiagnosticCameraMotion = false;
+        }
+#endif
 
         SetAsynchronousLoadingEnabled(true);
         SetCurrentSceneName("sponza.json");
@@ -1020,6 +1034,8 @@ public:
     {
 #if USE_DX11
         reference_image::Reset();
+        if (m_Bench)
+            m_Bench->SceneUnloading();
         m_DiagnosticObjects = {};
         m_DiagnosticObjectFrame = 0;
         m_DiagnosticResetFrame = 0;
@@ -1121,7 +1137,8 @@ public:
             }
         }
 #endif
-        m_OpaqueDrawStrategy = std::make_shared<InstancedOpaqueDrawStrategy>(*m_Scene);
+        m_OpaqueDrawStrategy = m_Bench ? std::make_shared<scene_bench::SceneOrderDrawStrategy>(*m_Scene)
+                                         : std::make_shared<InstancedOpaqueDrawStrategy>(*m_Scene);
         m_TransparentDrawStrategy = std::make_shared<TransparentDrawStrategy>(*m_Scene);
         m_PreviousViewsValid = false;
 
@@ -1143,6 +1160,10 @@ public:
             m_SunLight->name = "Sun";
             m_Scene->Lights.push_back(m_SunLight);
         }
+#if USE_DX11
+        if (m_Bench)
+            m_Bench->SceneLoaded(*m_Scene, m_SunLight);
+#endif
 
         if (m_Scene->DefaultCamera)
         {
@@ -1636,6 +1657,20 @@ public:
             m_PreviousLodBias = lodBias;
         }
 
+#if USE_DX11
+        if (m_Bench)
+        {
+            // The bench's "game" keeps a previous view also without temporal AA, except on the first frame and at a cut.
+            m_Bench->Advance(m_Camera);
+            if (int width = 0, height = 0; m_Bench->TakeResize(width, height))
+                glfwSetWindowSize(GetDeviceManager()->GetWindow(), width, height);
+            if (!m_Bench->HistoryValid())
+                m_PreviousViewsValid = false;
+            else if (m_ui.AntiAliasingMode == UIData::AntiAliasingMode::NONE)
+                m_PreviousViewsValid = true;
+        }
+#endif
+
         if (SetupView(renderSize, renderOffset, preTonemapping))
         {
             needNewPasses = true;
@@ -1738,6 +1773,8 @@ public:
             m_Scene->UpdateMeshBounds();
             m_Scene->UpdateTransformBuffers(m_CommandList);
         }
+        if (m_Bench)
+            m_Bench->Apply(m_CommandList, *m_Scene);
 #endif
         m_ToneMappingPass->BeginTrackingState(m_CommandList);
 
@@ -1797,6 +1834,12 @@ public:
             m_ui.EnableMaterialEvents);
 
 #if USE_DX11
+        if (m_Bench)
+        {
+            const auto* view = m_View->GetChildView(ViewType::PLANAR, 0);
+            m_Bench->DrawOpaque(m_CommandList, *view, *m_ViewPrevious->GetChildView(ViewType::PLANAR, 0),
+                                m_RenderTargets->m_GBufferFramebuffer->GetFramebuffer(*view));
+        }
         if (temporal_diagnostics::enabled(GetDevice()))
         {
             temporal_diagnostics::capture_gbuffer_jitter(GetDevice(), m_GBufferPass->GetViewBuffer(),
@@ -2342,6 +2385,10 @@ public:
 #endif
             {
                 float2 randomOffset = float2(float(rand()), float(rand()));
+#if USE_DX11
+                if (m_Bench)
+                    randomOffset = float2(0.f); // the same noise every frame: runs must give equal bytes
+#endif
                 m_SsaoPass->Render(m_CommandList, m_ui.SsaoParameters, *m_View, randomOffset);
             }
         }
@@ -2356,6 +2403,14 @@ public:
                 "ForwardTransparent",
                 m_ui.EnableMaterialEvents);
         }
+#if USE_DX11
+        if (m_Bench)
+        {
+            const auto* view = m_View->GetChildView(ViewType::PLANAR, 0);
+            m_Bench->DrawTransparent(m_CommandList, *view, *m_ViewPrevious->GetChildView(ViewType::PLANAR, 0),
+                                     m_RenderTargets->m_ForwardFramebuffer->GetFramebuffer(*view));
+        }
+#endif
 
         nvrhi::ITexture* renderColor = m_RenderTargets->m_HdrColor;
         nvrhi::ITexture* preResolveColor;
@@ -2583,6 +2638,14 @@ public:
             L"OPTISCALER_DEMO_SR_TEST", value, 256); return size != 0 && size < 256 && wcsstr(value, L"hud=lines") != nullptr; }();
         if (m_ui.DiagnosticHud && (temporal_diagnostics::enabled(GetDevice()) || srHud))
             temporal_diagnostics::draw_diagnostic_hud(GetDevice(), m_CommandList, m_CommonPasses.get(), framebuffer, windowViewport);
+        if (m_Bench)
+        {
+            const auto* view = m_View->GetChildView(ViewType::PLANAR, 0);
+            const auto* previous = m_ViewPrevious->GetChildView(ViewType::PLANAR, 0);
+            m_Bench->DrawHud(m_CommandList, *view, framebuffer);
+            m_Bench->Capture(m_CommandList, { m_RenderTargets->m_Depth, m_RenderTargets->m_MotionVectors }, *view, *previous,
+                             framebuffer);
+        }
 #endif
         m_ToneMappingPass->SaveCurrentState(m_CommandList);
 
@@ -2590,6 +2653,20 @@ public:
         GetDevice()->executeCommandList(m_CommandList);
 
 #if USE_DX11
+        if (m_Bench && m_Bench->Finish())
+            glfwSetWindowShouldClose(GetDeviceManager()->GetWindow(), 1);
+        // E1.14f scene bench, check B1: OPTISCALER_DEMO_FRAME_PICTURE=<file.png>@N saves what rendered frame N shows.
+        {
+            static const std::wstring picture = [] { wchar_t value[512] = {}; const DWORD size = GetEnvironmentVariableW(
+                L"OPTISCALER_DEMO_FRAME_PICTURE", value, 512); return size != 0 && size < 512 ? std::wstring(value) : std::wstring(); }();
+            static unsigned rendered = 0;
+            const size_t at = picture.find_last_of(L'@');
+            if (at != std::wstring::npos && ++rendered == static_cast<unsigned>(_wtoi(picture.c_str() + at + 1)))
+            {
+                const std::filesystem::path file(picture.substr(0, at));
+                m_ui.ScreenshotFileName = file.string();
+            }
+        }
         // E1.14e1 step Q (off unless OPTISCALER_DEMO_REFERENCE is set): supersampled reference of the frame just upscaled.
         // Runs after the frame was submitted and before AdvanceFrame, so the camera matrices are still this frame's.
         if (reference_image::Requested() && GetDevice()->getGraphicsAPI() == nvrhi::GraphicsAPI::D3D11 &&

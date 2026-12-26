@@ -1,4 +1,4 @@
-add_executable(ngx_dlss_demo WIN32 DemoMain.cpp NGXWrapper.h NGXWrapper.cpp TemporalDiagnostics.h TemporalDiagnostics.cpp TD_Internal.h TD_Hud.cpp TD_RenderDoc.cpp DebugLayers.h DebugLayers.cpp ReferenceImage.h ReferenceImage.cpp IdentitySelfTest.h IdentitySelfTest.cpp glue/RenderTargets.hpp glue/UIRenderer.hpp)
+add_executable(ngx_dlss_demo WIN32 DemoMain.cpp NGXWrapper.h NGXWrapper.cpp TemporalDiagnostics.h TemporalDiagnostics.cpp TD_Internal.h TD_Hud.cpp TD_RenderDoc.cpp DebugLayers.h DebugLayers.cpp ReferenceImage.h ReferenceImage.cpp SceneBench.h SceneBench.cpp IdentitySelfTest.h IdentitySelfTest.cpp glue/RenderTargets.hpp glue/UIRenderer.hpp)
 target_link_libraries(ngx_dlss_demo donut_core donut_engine donut_render donut_app)
 target_include_directories(ngx_dlss_demo PUBLIC . ./glue)
 

@@ -227,7 +227,13 @@ param(
     # E1.14f1: opt-in cases of NativeSR (Harness.NativeSR.ps1, runs and exits). Needs the window on screen and uses the real
     # mouse in the click cases.
     [switch]$AddonNativeSROnly,
-    [string]$AddonNativeSRCase = ''
+    [string]$AddonNativeSRCase = '',
+
+    # E1.14f: opt-in cases of the demo's scene bench (Harness.SceneBench.ps1, runs and exits). Needs no mouse or focus.
+    # -SceneBenchReference is the demo built from the previous commit, for check B1.
+    [switch]$SceneBenchOnly,
+    [string]$SceneBenchCase = '',
+    [string]$SceneBenchReference = ''
 )
 
 # E1.12: mechanical extraction. The body of V2 now lives in dot-sourced parts under .\harness\ (run in THIS script scope, so
@@ -257,6 +263,10 @@ if ($AddonMenuOnly) {   # E1.14e1b: self-contained cases; nothing below applies 
 if ($AddonNativeSROnly) {   # E1.14f1: self-contained cases; nothing below applies to them
     . (Join-Path $HarnessParts 'Harness.NativeSR.ps1')
     exit $script:NativeSRExitCode
+}
+if ($SceneBenchOnly) {   # E1.14f scene bench: self-contained cases; nothing below applies to them
+    . (Join-Path $HarnessParts 'Harness.SceneBench.ps1')
+    exit $script:SceneBenchExitCode
 }
 if ($RenderDocCaptureOnly) { exit $script:RenderDocExitCode }   # E1.12: the part cannot exit the entry script itself
 $harnessExitCode = 0
